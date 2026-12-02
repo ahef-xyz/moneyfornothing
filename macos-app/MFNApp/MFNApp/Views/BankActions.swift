@@ -7,6 +7,9 @@ struct CredentialsSheet: View {
     let connection: Connection
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State private var saving: Task<Void, Never>?
+    /// The new credentials are being stored: too late to cancel.
+    @State private var isWriting = false
     @State private var values: [String: String] = [:]
     @State private var error: String?
     /// Read once when the sheet opens (a YAXI bank's fields come from the keychain).
@@ -48,12 +51,22 @@ struct CredentialsSheet: View {
                 Text(error).foregroundStyle(.red).font(.callout)
             }
             HStack {
+                if saving != nil {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text(isWriting ? "Wird gespeichert …" : "Laufender Abgleich wird beendet …")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
-                Button("Abbrechen", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button("Abbrechen", role: .cancel) {
+                    saving?.cancel()
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(isWriting)
                 Button("Speichern", action: save)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(problem != nil || (fields.isEmpty && !isYAXIWithoutFields))
+                    .disabled(saving != nil || problem != nil || (fields.isEmpty && !isYAXIWithoutFields))
             }
         }
         .padding(20)
@@ -72,14 +85,33 @@ struct CredentialsSheet: View {
 
     private func save() {
         let credentials = CredentialForm.cleaned(values, fields: fields)
-        guard problem == nil else { return }
-        do {
-            try model.updateCredentials(credentials, for: connection)
-            values = [:]
-            dismiss()
-        } catch {
-            self.error = String(localized: "Speichern im Schlüsselbund fehlgeschlagen: \(error.localizedDescription)")
+        guard problem == nil, saving == nil else { return }
+        error = nil
+        AccessibilityNotification.Announcement(String(localized: "Laufender Abgleich wird beendet …")).post()
+        saving = Task {
+            defer {
+                saving = nil
+                isWriting = false
+            }
+            do {
+                try await model.updateCredentials(credentials, for: connection) { isWriting = true }
+                values = [:]
+                dismiss()
+            } catch is CancellationError {
+                // "Abbrechen": nothing was stored, the sheet is closed.
+            } catch AppModel.CredentialsChangeError.locked {
+                show(String(localized: "MFN ist gesperrt."))
+            } catch AppModel.CredentialsChangeError.removed {
+                show(String(localized: "Diese Bank wurde entfernt. Es wurde nichts gespeichert."))
+            } catch {
+                show(String(localized: "Speichern im Schlüsselbund fehlgeschlagen: \(error.localizedDescription)"))
+            }
         }
+    }
+
+    private func show(_ message: String) {
+        error = message
+        AccessibilityNotification.Announcement(message).post()
     }
 }
 

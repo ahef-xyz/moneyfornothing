@@ -97,6 +97,24 @@ public struct YAXIConnectionState: Hashable, Codable, Sendable, CustomStringConv
     public var accountsFetchedAt: Date?
     /// The bank as found in the search (field labels for "Zugangsdaten ändern").
     public var bankInfo: YAXIBank?
+    // Optional so states stored before these fields still decode.
+    /// What is known about the login sent last; survives a lock that loses the sync's result.
+    public var loginMark: LoginMark?
+    /// What an approval is due for (new consent, balances, account IDs). While there is any, only a
+    /// sync the user starts contacts the bank. Each goes when its own call succeeds.
+    public var dueApprovals: Set<String>?
+    /// Per account ID: how many days back the bank refused to go after a login. The login would
+    /// otherwise go out for the same refused period in every sync.
+    public var refusedDays: [String: Int]?
+    /// Raised when the credentials change: a sync from before cannot save its old state anymore.
+    public var revision: Int?
+
+    public enum LoginMark: String, Codable, Sendable {
+        /// Sent, no answer yet. Only a sync the user starts may send it again.
+        case sent
+        /// Rejected: never sent again until the credentials change (`YAXISetup.forgetConsent`).
+        case rejected
+    }
 
     public init(bank: String, bankName: String, bankInfo: YAXIBank? = nil, consent: Data? = nil, accounts: [KnownAccount] = [], accountsFetchedAt: Date? = nil) {
         self.bank = bank

@@ -166,7 +166,7 @@ struct MFNApp: App {
                     .keyboardShortcut("b", modifiers: .command)
                     .disabled(model.lock.isLocked)
                 AppearancePicker(model: model)
-                Button(model.showsInspector ? "Details ausblenden" : "Details einblenden") { model.showsInspector.toggle() }
+                Button(model.showsInspector ? "Details ausblenden" : "Details einblenden") { model.inspectorShownByUser.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])
                     .disabled(model.lock.isLocked)
                 Button(model.hideAmounts ? "Beträge einblenden" : "Beträge ausblenden") { model.hideAmounts.toggle() }

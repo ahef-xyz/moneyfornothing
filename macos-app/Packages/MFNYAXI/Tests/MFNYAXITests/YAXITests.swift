@@ -3,6 +3,8 @@ import Foundation
 import MFNConformance
 import MFNCore
 import RoutexModels
+import RoutexSettlement
+import RoutexTransport
 import Testing
 @testable import MFNYAXI
 
@@ -34,8 +36,8 @@ private func subject() -> ConformanceSubject {
             .init("Falsche Zugangsdaten", expected: .authFailed) {
                 Harness(backend: FakeBackend(fault: .invalidCredentials), consent: nil).connector
             },
-            .init("Freigabe läuft während des Syncs ab", expected: .sessionExpired) {
-                Harness(backend: FakeBackend(fault: .consentExpiredOnTransactions)).connector
+            .init("Abruf braucht eine Freigabe, kein Presenter", expected: .authRequired(.pushConfirm(message: ""))) {
+                Harness(backend: FakeBackend(fault: .consentExpiredOnTransactions), presenter: nil).connector
             },
             .init("Bank begrenzt Abrufe", expected: .rateLimited(retryAfter: 0)) {
                 Harness(backend: FakeBackend(fault: .accessExceeded)).connector
@@ -133,13 +135,329 @@ private func subject() -> ConformanceSubject {
         #expect(backend.calls.prefix(2) == ["accounts", "consent"])
     }
 
-    @Test func expiredConsentMidSyncIsDroppedForTheNextSync() async throws {
-        let harness = Harness(backend: FakeBackend(fault: .consentExpiredOnTransactions))
+    // MARK: Approval while fetching (VR Bank report, 2026-12-01)
+
+    private static func isAuthRequired(_ error: any Error) -> Bool {
+        if case ConnectorError.authRequired = error { true } else { false }
+    }
+
+    @Test func transactionsWaitForTheApprovalPerAccount() async throws {
+        let backend = FakeBackend()
+        backend.transactionPolls = 2
+        let harness = Harness(backend: backend)
+        let approvals = Self.waitForSheets(backend, harness.presenter)
         let accounts = try await harness.connector.accounts()
-        await #expect(throws: ConnectorError.sessionExpired) {
+        #expect(try await harness.connector.transactions(for: accounts[0], since: nil).count == 4)
+        #expect(try await harness.connector.transactions(for: accounts[1], since: nil).count == 2)
+        #expect(backend.accesses == ["consent", "consent"])
+        #expect(backend.calls.filter { $0 == "confirm" }.count == 6)
+        #expect(approvals.count == 2)
+        #expect(harness.presenter?.challenges.count == 2)
+        #expect(harness.presenter?.challenges.allSatisfy { if case .decoupled = $0 { true } else { false } } == true)
+        #expect(backend.receivedLogin == nil)
+        #expect(harness.states.current?.consent == TestValues.consentB)
+    }
+
+    @Test func balancesWaitForTheApproval() async throws {
+        let backend = FakeBackend()
+        backend.balancePolls = 2
+        let harness = Harness(backend: backend)
+        _ = Self.waitForSheets(backend, harness.presenter)
+        let accounts = try await harness.connector.accounts()
+        #expect(try await harness.connector.balance(for: accounts[0]).bookedCents == 123_456)
+        #expect(backend.accesses == ["consent"])
+        #expect(backend.calls.filter { $0 == "confirm" }.count == 3)
+        #expect(harness.presenter?.challenges.count == 1)
+    }
+
+    @Test func interruptedFetchRunsOnceMoreWithTheLogin() async throws {
+        let backend = FakeBackend(fault: .consentExpiredOnTransactions)
+        backend.transactionPolls = 1
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        #expect(try await harness.connector.transactions(for: accounts[0], since: nil).count == 4)
+        #expect(backend.accesses == ["consent", "login"])
+        #expect(backend.receivedLogin == YAXILogin(userID: TestValues.userID, password: TestValues.password))
+        // The login goes with the stored consent, but without the interrupted call's session.
+        #expect(backend.loginConsents == [TestValues.consentB])
+        #expect(backend.sessions == [Data("s1".utf8), nil])
+        #expect(!backend.calls.contains("consent"))
+        #expect(harness.states.current?.consent == TestValues.consentA)
+    }
+
+    @Test func rejectedLoginWhileFetchingIsNotRetried() async throws {
+        let harness = Harness(backend: FakeBackend(fault: .loginRejectedOnTransactions))
+        let accounts = try await harness.connector.accounts()
+        await #expect(throws: ConnectorError.authFailed) {
             _ = try await harness.connector.transactions(for: accounts[0], since: nil)
         }
+        #expect(harness.backend.accesses == ["consent", "login"])
+        // Even if the engine's state is lost: the same login never goes out again.
+        #expect(harness.states.current?.loginMark == .rejected)
+        await #expect(throws: ConnectorError.authFailed) { _ = try await harness.connector.accounts() }
+        #expect(harness.backend.accesses == ["consent", "login"])
+        try YAXISetup.forgetConsent(of: TestValues.connection, states: harness.states)
+        #expect(harness.states.current?.loginMark == nil)
+    }
+
+    @Test func secondInterruptEndsTheFetch() async throws {
+        let harness = Harness(backend: FakeBackend(fault: .alwaysInterruptedOnTransactions))
+        let accounts = try await harness.connector.accounts()
+        await #expect { _ = try await harness.connector.transactions(for: accounts[0], since: nil) } throws: { Self.isAuthRequired($0) }
+        #expect(harness.backend.accesses == ["consent", "login"])
+        // Useless consent: the user's next sync asks for a new one.
         #expect(harness.states.current?.consent == nil)
+        #expect(harness.states.current?.dueApprovals == [accounts[0].id.rawValue])
+    }
+
+    @Test func interruptedFetchWithoutLoginNeedsTheUser() async throws {
+        let harness = Harness(backend: FakeBackend(fault: .consentExpiredOnTransactions), login: nil)
+        let accounts = try await harness.connector.accounts()
+        await #expect { _ = try await harness.connector.transactions(for: accounts[0], since: nil) } throws: { Self.isAuthRequired($0) }
+        #expect(harness.backend.accesses == ["consent"])
+        #expect(harness.states.current?.consent == TestValues.consentB)
+    }
+
+    @Test func automaticFetchNeverAsksAndKeepsTheConsent() async throws {
+        let backend = FakeBackend()
+        backend.transactionPolls = 1
+        let harness = Harness(backend: backend)
+        try await AuthInteraction.$isAllowed.withValue(false) {
+            let accounts = try await harness.connector.accounts()
+            _ = try await harness.connector.balance(for: accounts[0])
+            await #expect { _ = try await harness.connector.transactions(for: accounts[0], since: nil) } throws: { Self.isAuthRequired($0) }
+        }
+        #expect(backend.accesses == ["refresh", "refresh"])
+        #expect(harness.presenter?.challenges.isEmpty == true)
+        #expect(backend.receivedLogin == nil)
+        #expect(harness.states.current?.consent == TestValues.consentB)
+    }
+
+    @Test func unlockNeverAsksOrLogsInAndWaitsForTheUser() async throws {
+        let backend = FakeBackend(fault: .consentExpiredOnTransactions)
+        let harness = Harness(backend: backend)
+        try await AuthInteraction.$isUserStarted.withValue(false) {
+            let accounts = try await harness.connector.accounts()
+            _ = try await harness.connector.balance(for: accounts[0])
+            await #expect { _ = try await harness.connector.transactions(for: accounts[0], since: nil) } throws: { Self.isAuthRequired($0) }
+            // The next unlock (the sync state is idle again) does not even contact the bank.
+            let calls = backend.calls.count
+            await #expect { _ = try await harness.connector.accounts() } throws: { Self.isAuthRequired($0) }
+            #expect(backend.calls.count == calls)
+        }
+        #expect(backend.accesses == ["refresh", "refresh"])
+        #expect(backend.userInSession == [false, false, false])
+        #expect(backend.receivedLogin == nil)
+        #expect(harness.presenter?.challenges.isEmpty == true)
+
+        // The user syncs: it works, and unlocking may sync again.
+        let accounts = try await harness.connector.accounts()
+        _ = try await harness.connector.transactions(for: accounts[0], since: nil)
+        #expect(harness.states.current?.dueApprovals == nil)
+        #expect(harness.states.current?.loginMark == nil)
+    }
+
+    /// Balances succeed, then the app locks while the transactions approval is open: the approval
+    /// stays due, also with an account list that is old enough to be fetched again.
+    @Test func lockDuringAnApprovalKeepsItDue() async throws {
+        let backend = FakeBackend()
+        backend.transactionPolls = 100_000
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        var state = try #require(harness.states.current)
+        state.dueApprovals = [accounts[0].id.rawValue]
+        try harness.states.set(state, for: TestValues.connection)
+        _ = try await harness.connector.accounts()
+        _ = try await harness.connector.balance(for: accounts[0])
+        #expect(harness.states.current?.dueApprovals == [accounts[0].id.rawValue])
+
+        // The second account had nothing due: stored before its approval is shown.
+        let fetch = Task { try await harness.connector.transactions(for: accounts[1], since: nil) }
+        while !backend.calls.contains("confirm") { await Task.yield() }
+        fetch.cancel()
+        _ = await fetch.result
+        let due = Set(accounts.map(\.id.rawValue))
+        #expect(harness.states.current?.dueApprovals == due)
+
+        state = try #require(harness.states.current)
+        state.accountsFetchedAt = .distantPast
+        try harness.states.set(state, for: TestValues.connection)
+        let calls = backend.calls.count
+        for allowed in [true, false] {
+            await AuthInteraction.$isAllowed.withValue(allowed) {
+                await AuthInteraction.$isUserStarted.withValue(false) {
+                    await #expect { _ = try await harness.connector.accounts() } throws: { Self.isAuthRequired($0) }
+                }
+            }
+        }
+        #expect(backend.calls.count == calls)
+        #expect(backend.receivedLogin == nil)
+    }
+
+    @Test func olderSyncCannotSaveAfterTheCredentialsChanged() async throws {
+        let backend = FakeBackend()
+        backend.transactionPolls = 1
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        let states = harness.states
+        backend.onConsentCall = { try? YAXISetup.forgetConsent(of: TestValues.connection, states: states) }
+        await #expect(throws: ConnectorError.cancelled) {
+            _ = try await harness.connector.transactions(for: accounts[0], since: nil)
+        }
+        #expect(states.current?.consent == nil)
+        #expect(states.current?.dueApprovals == nil)
+        #expect(!backend.calls.contains("confirm"))
+    }
+
+    @Test func approvalsSayWhatTheyAreFor() async throws {
+        let backend = FakeBackend()
+        backend.balancePolls = 1
+        backend.transactionPolls = 1
+        let harness = Harness(backend: backend)
+        _ = Self.waitForSheets(backend, harness.presenter)
+        let accounts = try await harness.connector.accounts()
+        _ = try await harness.connector.balance(for: accounts[0])
+        for account in accounts { _ = try await harness.connector.transactions(for: account, since: nil) }
+        let messages = (harness.presenter?.challenges ?? []).compactMap { challenge -> String? in
+            if case let .decoupled(message, _) = challenge { message } else { nil }
+        }
+        #expect(messages.count == 3)
+        #expect(Set(messages).count == 3)
+        #expect(messages.allSatisfy { $0.hasSuffix(YAXIConnector.defaultApprovalMessage) })
+        #expect(messages.dropFirst().first?.contains("Girokonto") == true)
+        #expect(messages.last?.contains("Tagesgeld") == true)
+    }
+
+    @Test func loginWithoutAnswerWaitsForTheUser() async throws {
+        let harness = Harness(consent: nil)
+        var state = try #require(harness.states.current)
+        state.loginMark = .sent
+        try harness.states.set(state, for: TestValues.connection)
+        await AuthInteraction.$isUserStarted.withValue(false) {
+            await #expect { _ = try await harness.connector.accounts() } throws: { Self.isAuthRequired($0) }
+        }
+        #expect(harness.backend.receivedLogin == nil)
+        _ = try await harness.connector.accounts()
+        #expect(harness.backend.receivedLogin != nil)
+        #expect(harness.states.current?.loginMark == nil)
+    }
+
+    @Test func loginIsMarkedUnknownWhenTheBankDoesNotAnswer() async throws {
+        let harness = Harness(backend: FakeBackend(fault: .providerDown), consent: nil)
+        await #expect(throws: ConnectorError.bankUnavailable) { _ = try await harness.connector.accounts() }
+        #expect(harness.states.current?.loginMark == .sent)
+    }
+
+    /// One login per account and sync, also if the result brings no new consent.
+    @Test func loginIsSentAtMostOncePerAccountAndSync() async throws {
+        let backend = FakeBackend(fault: .consentExpiredOnTransactions)
+        backend.loginReturnsConsent = false
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        for account in accounts { _ = try await harness.connector.transactions(for: account, since: nil) }
+        #expect(backend.accesses == ["consent", "login", "consent", "login"])
+        await #expect { _ = try await harness.connector.transactions(for: accounts[0], since: nil) } throws: { Self.isAuthRequired($0) }
+        #expect(backend.accesses.filter { $0 == "login" }.count == 2)
+    }
+
+    @Test func periodFallbackDoesNotSendTheLoginAgain() async throws {
+        let backend = FakeBackend(fault: .interruptedAndLongPeriodRefused)
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        await #expect { _ = try await harness.connector.transactions(for: accounts[0], since: nil) } throws: { Self.isAuthRequired($0) }
+        #expect(backend.accesses == ["consent", "login", "consent"])
+        #expect(harness.states.current?.refusedDays == [accounts[0].id.rawValue: YAXIConnector.firstImportDays])
+
+        // The user's next sync starts with the short period and gets through.
+        _ = try await harness.connector.accounts()
+        #expect(try await harness.connector.transactions(for: accounts[0], since: nil).count == 4)
+        #expect(backend.accesses == ["consent", "login", "consent", "consent", "login"])
+    }
+
+    /// One account's refused period limits neither another account nor a shorter period of its own.
+    @Test func refusedPeriodOnlyCountsForItsAccountAndLength() async throws {
+        let backend = FakeBackend()
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        var state = try #require(harness.states.current)
+        state.refusedDays = [accounts[0].id.rawValue: YAXIConnector.firstImportDays]
+        try harness.states.set(state, for: TestValues.connection)
+        _ = try await harness.connector.accounts()
+
+        let today = BankDay(Date())
+        let since = today.adding(days: -120)
+        _ = try await harness.connector.transactions(for: accounts[0], since: nil)
+        _ = try await harness.connector.transactions(for: accounts[0], since: since.startDate)
+        _ = try await harness.connector.transactions(for: accounts[1], since: nil)
+        #expect(backend.requestedFrom == [
+            today.adding(days: -YAXIConnector.fallbackDays), since, today.adding(days: -YAXIConnector.firstImportDays),
+        ])
+    }
+
+    @Test func cancelledSyncDoesNotSendTheLogin() async throws {
+        let backend = FakeBackend(fault: .consentExpiredOnTransactions)
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        backend.onConsentCall = { withUnsafeCurrentTask { $0?.cancel() } }
+        let fetch = Task { try await harness.connector.transactions(for: accounts[0], since: nil) }
+        await #expect(throws: ConnectorError.cancelled) { _ = try await fetch.value }
+        #expect(backend.accesses == ["consent"])
+        #expect(harness.states.current?.loginMark == nil)
+    }
+
+    /// The bank approves only once the sheet of this approval is up.
+    private static func waitForSheets(_ backend: FakeBackend, _ presenter: ScriptedPresenter?) -> Counter {
+        let counter = Counter()
+        backend.beforeApproved = {
+            let expected = counter.next()
+            for _ in 0..<500 where (presenter?.challenges.count ?? 0) < expected {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        return counter
+    }
+
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        var count: Int { lock.withLock { value } }
+        func next() -> Int { lock.withLock { value += 1; return value } }
+    }
+
+    @Test func cancelledApprovalEndsTheFetchAndKeepsTheConsent() async throws {
+        let backend = FakeBackend()
+        backend.transactionPolls = 100_000
+        let harness = Harness(backend: backend, presenter: ScriptedPresenter(.cancel))
+        let accounts = try await harness.connector.accounts()
+        await #expect(throws: ConnectorError.cancelled) {
+            _ = try await harness.connector.transactions(for: accounts[0], since: nil)
+        }
+        #expect(backend.accesses == ["consent"])
+        #expect(harness.states.current?.consent == TestValues.consentB)
+    }
+
+    @Test func approvalTimeoutWhileFetchingLeavesItDue() async throws {
+        /// Every look at the clock is a minute later.
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var date = Date()
+            func next() -> Date { lock.withLock { date += 60; return date } }
+        }
+        let clock = Clock()
+        let backend = FakeBackend()
+        backend.transactionPolls = 100_000
+        let harness = Harness(backend: backend, now: { clock.next() })
+        let accounts = try await harness.connector.accounts()
+        await #expect { _ = try await harness.connector.transactions(for: accounts[0], since: nil) } throws: { Self.isAuthRequired($0) }
+        #expect(backend.calls.filter { $0 == "confirm" }.count < 10)
+        #expect(backend.accesses == ["consent"])
+        #expect(harness.states.current?.consent == TestValues.consentB)
+        #expect(harness.states.current?.dueApprovals == [accounts[0].id.rawValue])
+        let calls = backend.calls.count
+        await AuthInteraction.$isUserStarted.withValue(false) {
+            await #expect { _ = try await harness.connector.accounts() } throws: { Self.isAuthRequired($0) }
+        }
+        #expect(backend.calls.count == calls)
     }
 
     @Test func tanEntry() async throws {
@@ -211,6 +529,10 @@ private func subject() -> ConformanceSubject {
         let harness = Harness(usedCalls: 900)
         await #expect(throws: ConnectorError.self) {
             try await AuthInteraction.$isAllowed.withValue(false) { _ = try await harness.connector.accounts() }
+        }
+        // Also after unlocking.
+        await #expect(throws: ConnectorError.self) {
+            try await AuthInteraction.$isUserStarted.withValue(false) { _ = try await harness.connector.accounts() }
         }
         #expect(harness.backend.calls.isEmpty)
         // The user may still sync.
@@ -404,6 +726,21 @@ private func subject() -> ConformanceSubject {
         #expect(result.data.isEmpty)
     }
 
+    /// Transactions pass the same check; their amounts are strings and stay exact.
+    @Test func verifiedTransactionsKeepTheirAmounts() throws {
+        let ticket = UUID()
+        func b64(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        let item = String(decoding: try JSONEncoder().encode(FakeBackend.transaction("-1234567.89", daysAgo: 1)), as: UTF8.self)
+        let signed = b64(Data(#"{"alg":"HS256"}"#.utf8)) + "."
+            + b64(Data(#"{"data":{"data":[\#(item)],"ticketId":"\#(ticket.uuidString.lowercased())","timestamp":"2026-11-25T10:00:00Z"}}"#.utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(signed.utf8), using: SymmetricKey(data: Self.secret))
+        let payload = try YAXIResultVerifier.verifiedPayload("\(signed).\(b64(Data(mac)))", secret: Self.secret, ticketID: ticket)
+        let result = try JSONDecoder().decode(TransactionsResult.self, from: payload)
+        #expect(result.data?.first?.amount.amount == Decimal(string: "-1234567.89"))
+    }
+
     @Test func rejectsForgedOrForeignResults() {
         let ticket = UUID()
         #expect(throws: YAXIResultVerifier.Failure.signature) {
@@ -446,6 +783,20 @@ private func subject() -> ConformanceSubject {
         #expect(YAXIErrors.map(RoutexError.unrecognizedResponse(status: 502, text: "")) == .connector(.bankUnavailable))
         #expect(YAXIErrors.map(URLError(.notConnectedToInternet)) == .connector(.bankUnavailable))
         #expect(YAXIErrors.map(CancellationError()) == .connector(.cancelled))
+        // What YAXI's transport really throws.
+        #expect(YAXIErrors.map(HTTPError.transportFailure(underlying: URLError(.networkConnectionLost))) == .connector(.bankUnavailable))
+        #expect(YAXIErrors.map(HTTPError.transportFailure(underlying: URLError(.cancelled))) == .connector(.cancelled))
+        #expect(YAXIErrors.map(HTTPError.transportFailure(underlying: CancellationError())) == .connector(.cancelled))
+        #expect(YAXIErrors.map(HTTPError.noResponse) == .connector(.bankUnavailable))
+        // Key settlement: only a busy or broken service is temporary, everything else stays blocked.
+        func settlement(_ reason: String) -> YAXIFailure { YAXIErrors.map(KeySettlementError.malformedResponse(reason: reason)) }
+        let blocked = YAXIFailure.connector(.formatChanged(detail: "yaxi attestation"))
+        #expect(settlement("settlement HTTP 429: x") == .connector(.rateLimited(retryAfter: YAXIErrors.accessExceededRetry)))
+        #expect(settlement("settlement HTTP 503: x") == .connector(.bankUnavailable))
+        #expect(settlement("settlement HTTP 403: 503") == blocked)
+        #expect(settlement("settlement HTTP 5030: x") == blocked)
+        #expect(settlement("HTTP 503: x") == blocked)
+        #expect(YAXIErrors.map(KeySettlementError.measurementMismatch) == blocked)
     }
 }
 

@@ -56,6 +56,15 @@ enum YAXIStep<Payload: Sendable>: Sendable {
     case dialog(YAXIDialog, next: @Sendable (YAXIAnswer) async throws -> YAXIStep<Payload>)
 }
 
+/// What an interactive call is authorized with.
+enum YAXIAccess: Sendable {
+    /// The stored consent. The bank may still ask something; YAXI answers `interruptError` if it
+    /// needs the login for that.
+    case consent(Data)
+    /// The bank login, with the stored consent so the bank asks no more than it has to.
+    case login(bank: String, YAXILogin, consent: Data)
+}
+
 /// The calls the connector needs, without YAXI's client types. The live implementation is
 /// `RoutexBackend`; tests replace it.
 protocol YAXIBackend: Sendable {
@@ -64,6 +73,10 @@ protocol YAXIBackend: Sendable {
     func accounts(consent: Data, session: Data?, userInSession: Bool) async throws -> YAXIOutcome<[RXAccount]>
     func balances(consent: Data, accounts: [AccountReference], session: Data?, userInSession: Bool) async throws -> YAXIOutcome<RXBalances>
     func transactions(consent: Data, account: AccountReference, from: BankDay, session: Data?, userInSession: Bool) async throws -> YAXIOutcome<[RXTransaction]>
+
+    /// The same two calls with the user at the Mac: the bank may ask for an approval.
+    func balances(access: YAXIAccess, accounts: [AccountReference], session: Data?) async throws -> YAXIStep<RXBalances>
+    func transactions(access: YAXIAccess, account: AccountReference, from: BankDay, session: Data?) async throws -> YAXIStep<[RXTransaction]>
 
     /// A new consent: the accounts service with the bank login and `recurringConsents`.
     func consent(bank: String, login: YAXILogin) async throws -> YAXIStep<[RXAccount]>
@@ -121,49 +134,105 @@ struct RoutexBackend: YAXIBackend {
         return YAXIOutcome(payload: response.result ?? [], consent: response.connectionData?.bytes, session: response.session?.bytes)
     }
 
-    func consent(bank: String, login: YAXILogin) async throws -> YAXIStep<[RXAccount]> {
-        let ticket = try tickets.accounts()
-        let credentials = Credentials(connectionID: try RoutexModels.ConnectionID(bank), userID: login.userID, password: login.password)
-        usage.record()
-        let first = try await client.accounts(ticket: ticket, credentials: credentials, fields: Self.accountFields, recurringConsents: true)
-        return try await step(first, ticket: ticket)
+    func balances(access: YAXIAccess, accounts: [AccountReference], session: Data?) async throws -> YAXIStep<RXBalances> {
+        let ticket = try tickets.balances()
+        let session = session.map(Session.init)
+        let client = self.client
+        let first: Response<BalancesResult>
+        switch access {
+        case let .consent(consent):
+            usage.record()
+            first = try await client.balances(ticket: ticket, connectionData: ConnectionData(consent), accounts: accounts, session: session)
+        case let .login(bank, login, consent):
+            let credentials = try Self.credentials(bank: bank, login: login, consent: consent)
+            usage.record()
+            first = try await client.balances(ticket: ticket, credentials: credentials, accounts: accounts, session: session, recurringConsents: true)
+        }
+        return try await step(
+            first, ticket: ticket,
+            confirm: { try await client.confirmBalances(ticket: ticket, context: $0) },
+            respond: { try await client.respondBalances(ticket: ticket, context: $0, response: $1) },
+            payload: { $0.data })
     }
 
-    private func step(_ response: Response<AccountsResult>, ticket: AccountsTicket) async throws -> YAXIStep<[RXAccount]> {
+    func transactions(access: YAXIAccess, account: AccountReference, from: BankDay, session: Data?) async throws -> YAXIStep<[RXTransaction]> {
+        let ticket = try tickets.transactions(account: account, from: try ISODate(from.iso))
+        let session = session.map(Session.init)
         let client = self.client
-        let secret = key.secret
-        let usage = self.usage
+        let first: Response<TransactionsResult>
+        switch access {
+        case let .consent(consent):
+            usage.record()
+            first = try await client.transactions(ticket: ticket, connectionData: ConnectionData(consent), session: session)
+        case let .login(bank, login, consent):
+            let credentials = try Self.credentials(bank: bank, login: login, consent: consent)
+            usage.record()
+            first = try await client.transactions(ticket: ticket, credentials: credentials, session: session, recurringConsents: true)
+        }
+        return try await step(
+            first, ticket: ticket,
+            confirm: { try await client.confirmTransactions(ticket: ticket, context: $0) },
+            respond: { try await client.respondTransactions(ticket: ticket, context: $0, response: $1) },
+            payload: { $0.data ?? [] })
+    }
+
+    func consent(bank: String, login: YAXILogin) async throws -> YAXIStep<[RXAccount]> {
+        let ticket = try tickets.accounts()
+        let client = self.client
+        let credentials = try Self.credentials(bank: bank, login: login, consent: nil)
+        usage.record()
+        let first = try await client.accounts(ticket: ticket, credentials: credentials, fields: Self.accountFields, recurringConsents: true)
+        return try await step(
+            first, ticket: ticket,
+            confirm: { try await client.confirmAccounts(ticket: ticket, context: $0) },
+            respond: { try await client.respondAccounts(ticket: ticket, context: $0, response: $1) },
+            payload: { $0.data })
+    }
+
+    private static func credentials(bank: String, login: YAXILogin, consent: Data?) throws -> Credentials {
+        Credentials(connectionID: try RoutexModels.ConnectionID(bank), userID: login.userID, password: login.password,
+                    connectionData: consent.map { ConnectionData($0) })
+    }
+
+    /// One answer of an interactive call, the same for every service. `confirm` and `respond` continue
+    /// the call with its own ticket; a result counts only with a valid signature for that ticket.
+    private func step<Ticket: RoutexTicket, Result: RoutexResult, Payload: Sendable>(
+        _ response: Response<Result>, ticket: Ticket,
+        confirm: @escaping @Sendable (ConfirmationContext) async throws -> Response<Result>,
+        respond: @escaping @Sendable (InputContext, String) async throws -> Response<Result>,
+        payload: @escaping @Sendable (Result) -> Payload
+    ) async throws -> YAXIStep<Payload> {
+        // Each answer is a call to the service; whether YAXI bills it is open (O1).
+        let confirmed: @Sendable (ConfirmationContext) async throws -> YAXIStep<Payload> = { context in
+            usage.record()
+            return try await step(try await confirm(context), ticket: ticket, confirm: confirm, respond: respond, payload: payload)
+        }
         switch response {
         case let .result(result):
-            let payload = try YAXIResultVerifier.verifiedPayload(result.authenticated.jwt, secret: secret, ticketID: ticket.id)
-            let accounts = try JSONDecoder().decode(AccountsResult.self, from: payload)
-            return .done(YAXIOutcome(payload: accounts.data, consent: result.connectionData?.bytes, session: result.session?.bytes))
+            let data = try YAXIResultVerifier.verifiedPayload(result.authenticated.jwt, secret: key.secret, ticketID: ticket.id)
+            let verified = try JSONDecoder().decode(Result.self, from: data)
+            return .done(YAXIOutcome(payload: payload(verified), consent: result.connectionData?.bytes, session: result.session?.bytes))
         case let .dialog(dialog):
-            let mapped = Self.dialog(dialog)
-            return .dialog(mapped) { answer in
+            return .dialog(Self.dialog(dialog)) { answer in
                 switch dialog.input {
                 case let .confirmation(context, _):
-                    // Each answer is a call to the service; whether YAXI bills it is open (O1).
-                    usage.record()
-                    return try await step(try await client.confirmAccounts(ticket: ticket, context: context), ticket: ticket)
+                    return try await confirmed(context)
                 case let .field(_, _, _, _, context), let .selection(_, context):
                     guard case let .text(text) = answer else { throw ConnectorError.cancelled }
                     usage.record()
-                    return try await step(try await client.respondAccounts(ticket: ticket, context: context, response: text), ticket: ticket)
+                    return try await step(try await respond(context, text), ticket: ticket, confirm: confirm, respond: respond, payload: payload)
                 }
             }
         case let .redirect(redirect):
             return .dialog(YAXIDialog(message: nil, image: nil, input: .redirect(redirect.url))) { _ in
-                usage.record()
-                return try await step(try await client.confirmAccounts(ticket: ticket, context: redirect.context), ticket: ticket)
+                try await confirmed(redirect.context)
             }
         case let .redirectHandle(handle):
             // No default redirect URI is set: register MFN's own for this redirect (one call).
             usage.record()
             let url = try await client.registerRedirectURI(ticket: ticket, handle: handle.handle, redirectURI: Self.redirectURI)
             return .dialog(YAXIDialog(message: nil, image: nil, input: .redirect(url))) { _ in
-                usage.record()
-                return try await step(try await client.confirmAccounts(ticket: ticket, context: handle.context), ticket: ticket)
+                try await confirmed(handle.context)
             }
         }
     }

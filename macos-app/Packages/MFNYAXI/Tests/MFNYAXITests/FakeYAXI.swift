@@ -47,7 +47,14 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
     enum Fault: Sendable {
         case none
         case consentExpiredOnAccounts
+        /// Transactions need the user: the stored consent alone answers `interruptError`.
         case consentExpiredOnTransactions
+        /// The same, and the bank rejects the login.
+        case loginRejectedOnTransactions
+        /// `interruptError` even with the login.
+        case alwaysInterruptedOnTransactions
+        /// Interrupted with the consent; the login then refuses periods over 90 days.
+        case interruptedAndLongPeriodRefused
         case invalidCredentials
         case accessExceeded
         case periodOutOfBoundsBeyond(days: Int)
@@ -79,6 +86,22 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
     var consentScript: ConsentScript
     var transactionsByIBAN: [String: [RXTransaction]]
     private(set) var calls: [String] = []
+    /// How balances and transactions were authorized: refresh, consent, login.
+    private(set) var accesses: [String] = []
+    /// The bank wants each transactions call approved, after this many polls.
+    var transactionPolls: Int?
+    /// The same for balances.
+    var balancePolls: Int?
+    /// Runs before the last answer of an approval (tests wait for the sheet here).
+    var beforeApproved: (@Sendable () async -> Void)?
+    /// Without new connection data in the login's result.
+    var loginReturnsConsent = true
+    /// Runs when a call arrives with the consent.
+    var onConsentCall: (@Sendable () -> Void)?
+    /// First day of each interactive transactions call.
+    private(set) var requestedFrom: [BankDay] = []
+    private(set) var loginConsents: [Data] = []
+    private(set) var sessions: [Data?] = []
     private(set) var userInSession: [Bool] = []
     private(set) var receivedLogin: YAXILogin?
     private(set) var receivedAnswers: [YAXIAnswer] = []
@@ -142,6 +165,11 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
 
     func balances(consent: Data, accounts: [AccountReference], session: Data?, userInSession: Bool) async throws -> YAXIOutcome<RXBalances> {
         record("balances", userInSession)
+        lock.withLock { accesses.append("refresh") }
+        return try balancesOutcome(accounts)
+    }
+
+    private func balancesOutcome(_ accounts: [AccountReference]) throws -> YAXIOutcome<RXBalances> {
         try commonFaults()
         let entries = accounts.map { reference in
             AccountBalances(account: reference, balances: [
@@ -154,7 +182,19 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
 
     func transactions(consent: Data, account: AccountReference, from: BankDay, session: Data?, userInSession: Bool) async throws -> YAXIOutcome<[RXTransaction]> {
         record("transactions", userInSession)
-        if case .consentExpiredOnTransactions = fault { throw RoutexError.interruptError }
+        lock.withLock { accesses.append("refresh") }
+        if interruptsTransactions || transactionPolls != nil { throw RoutexError.interruptError }
+        return try transactionsOutcome(account, from: from)
+    }
+
+    private var interruptsTransactions: Bool {
+        switch fault {
+        case .consentExpiredOnTransactions, .loginRejectedOnTransactions, .alwaysInterruptedOnTransactions, .interruptedAndLongPeriodRefused: true
+        default: false
+        }
+    }
+
+    private func transactionsOutcome(_ account: AccountReference, from: BankDay) throws -> YAXIOutcome<[RXTransaction]> {
         if case let .periodOutOfBoundsBeyond(days) = fault, from < BankDay(Date()).adding(days: -days) {
             throw RoutexError.periodOutOfBounds(userMessage: nil)
         }
@@ -166,6 +206,47 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
             return day >= from
         }
         return YAXIOutcome(payload: inRange, consent: nil, session: nil)
+    }
+
+    func balances(access: YAXIAccess, accounts: [AccountReference], session: Data?) async throws -> YAXIStep<RXBalances> {
+        record("balances", true)
+        note(access, session)
+        let done = YAXIStep.done(try balancesOutcome(accounts))
+        return balancePolls.map { pollStep(remaining: $0, done: done) } ?? done
+    }
+
+    func transactions(access: YAXIAccess, account: AccountReference, from: BankDay, session: Data?) async throws -> YAXIStep<[RXTransaction]> {
+        record("transactions", true)
+        note(access, session)
+        lock.withLock { requestedFrom.append(from) }
+        var outcome = try transactionsOutcome(account, from: from)
+        switch access {
+        case .consent:
+            onConsentCall?()
+            if interruptsTransactions { throw RoutexError.interruptError }
+        case .login:
+            if case .interruptedAndLongPeriodRefused = fault, from < BankDay(Date()).adding(days: -90) {
+                throw RoutexError.periodOutOfBounds(userMessage: nil)
+            }
+            if case .loginRejectedOnTransactions = fault { throw RoutexError.invalidCredentials(userMessage: nil) }
+            if case .alwaysInterruptedOnTransactions = fault { throw RoutexError.interruptError }
+            if loginReturnsConsent { outcome.consent = TestValues.consentA }
+        }
+        let done = YAXIStep.done(outcome)
+        return transactionPolls.map { pollStep(remaining: $0, done: done) } ?? done
+    }
+
+    private func note(_ access: YAXIAccess, _ session: Data?) {
+        lock.withLock {
+            sessions.append(session)
+            switch access {
+            case .consent: accesses.append("consent")
+            case let .login(_, login, consent):
+                accesses.append("login")
+                receivedLogin = login
+                loginConsents.append(consent)
+            }
+        }
     }
 
     func consent(bank: String, login: YAXILogin) async throws -> YAXIStep<[RXAccount]> {
@@ -205,13 +286,17 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
         }
     }
 
-    private func pollStep(remaining: Int, done: YAXIStep<[RXAccount]>) -> YAXIStep<[RXAccount]> {
+    private func pollStep<Payload: Sendable>(remaining: Int, done: YAXIStep<Payload>) -> YAXIStep<Payload> {
         .dialog(YAXIDialog(message: nil, image: nil, input: .poll(delay: 1))) { [self] answer in
             lock.withLock {
                 calls.append("confirm")
                 receivedAnswers.append(answer)
             }
-            return remaining > 0 ? pollStep(remaining: remaining - 1, done: done) : done
+            // Like a real request in a cancelled task.
+            try Task.checkCancellation()
+            if remaining > 0 { return pollStep(remaining: remaining - 1, done: done) }
+            await beforeApproved?()
+            return done
         }
     }
 
@@ -263,7 +348,7 @@ struct Harness {
 
     init(backend: FakeBackend = FakeBackend(), consent: Data? = TestValues.consentA, accounts: [YAXIConnectionState.KnownAccount] = [],
          fetchedAt: Date? = nil, presenter: ScriptedPresenter? = ScriptedPresenter(), login: YAXILogin? = YAXILogin(userID: TestValues.userID, password: TestValues.password),
-         usedCalls: Int = 0) {
+         usedCalls: Int = 0, now: @escaping @Sendable () -> Date = Date.init) {
         self.backend = backend
         let usage = YAXIUsage(defaults: UserDefaults(suiteName: "yaxi-tests-\(UUID().uuidString)") ?? .standard)
         usage.record(usedCalls)
@@ -277,6 +362,7 @@ struct Harness {
             login: { login },
             backend: { backend },
             sleep: { _ in await Task.yield() },
+            now: now,
             usage: usage
         )
     }

@@ -137,4 +137,9 @@ final class AppLock {
             lastError = Problem(message: error.localizedDescription)
         }
     }
+
+    #if DEBUG
+    /// Unit tests: unlocked without Touch ID and without opening any data (`onUnlock` does not run).
+    func unlockForTesting() { isLocked = false }
+    #endif
 }

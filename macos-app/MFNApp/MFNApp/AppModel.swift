@@ -120,16 +120,50 @@ final class AppModel {
             readInThisList = []
         }
     }
-    /// Selected rows in the transaction list. Selecting exactly one opens the inspector.
+    /// Selected rows in the transaction list. Selecting exactly one opens the inspector, unless
+    /// the user closed it.
     var selectedTransactionIDs: Set<TransactionID> = [] {
         didSet {
             guard selectedTransactionIDs.count == 1, oldValue != selectedTransactionIDs else { return }
-            showsInspector = true
+            openInspectorForSelection()
             // Focusing one row reads it (a multiple selection does not, nor moving on after a review).
             if !selectsWithoutReading { markRead(selectedTransactionIDs) }
         }
     }
-    var showsInspector = false
+    private(set) var showsInspector = false
+    /// The inspector as the user shows or hides it (toolbar, ⌥⌘I, dragging the divider). Closed
+    /// by the user, it stays closed on the next selection and launch until they open it again.
+    /// Locking sets `showsInspector` directly: that is no choice of the user.
+    var inspectorShownByUser: Bool {
+        get { showsInspector }
+        set {
+            guard newValue != showsInspector, !lock.isLocked else { return }
+            setInspectorByUser(newValue)
+        }
+    }
+    static var inspectorClosedKey: String { LaunchProfile.launched.scoped("inspectorClosedByUser") }
+
+    /// `inspectorShownByUser` without the lock check.
+    func setInspectorByUser(_ shown: Bool) {
+        showsInspector = shown
+        saidInspectorIsClosed = false
+        UserDefaults.standard.set(!shown, forKey: Self.inspectorClosedKey)
+    }
+
+    /// VoiceOver heard that the inspector stays closed: once after closing it and per launch.
+    @ObservationIgnored private var saidInspectorIsClosed = false
+
+    private func openInspectorForSelection() {
+        guard !UserDefaults.standard.bool(forKey: Self.inspectorClosedKey) else {
+            if !showsInspector, !saidInspectorIsClosed {
+                saidInspectorIsClosed = true
+                AccessibilityNotification.Announcement(String(localized: "Details sind ausgeblendet. Mit ⌥⌘I einblenden.")).post()
+            }
+            return
+        }
+        showsInspector = true
+    }
+
     /// Search, filter and sort of the transaction list. Kept while switching lists (like Finder's
     /// search); the account filter only applies to the overview lists.
     var ledgerQuery = TransactionQuery() {
@@ -143,9 +177,9 @@ final class AppModel {
     var focusRequest: FocusArea?
 
     enum FocusArea { case sidebar, content }
-    /// Selected position in a depot (ISIN). Selecting one opens the inspector, like transactions.
+    /// Selected position in a depot (ISIN). Opens the inspector like transactions do.
     var selectedPositionISIN: String? {
-        didSet { if selectedPositionISIN != nil, oldValue != selectedPositionISIN { showsInspector = true } }
+        didSet { if selectedPositionISIN != nil, oldValue != selectedPositionISIN { openInspectorForSelection() } }
     }
     /// Sidebar order of banks and accounts (drag and drop). A UI preference in `UserDefaults`, not
     /// ledger data; IDs of the demo and the live database never collide.
@@ -206,6 +240,10 @@ final class AppModel {
     @ObservationIgnored private var categorizeAgain = false
     /// Sync runs started from the UI (unlock, ⌘R, new bank); cancelled when locking.
     @ObservationIgnored private var syncTasks: [UUID: Task<Void, Never>] = [:]
+    /// Ends once the syncs cancelled by locking have really ended (new credentials wait for it).
+    @ObservationIgnored private var endedSyncs: Task<Void, Never>?
+    /// Connections being removed or merged away: nothing may be stored for them anymore.
+    @ObservationIgnored private var removingConnections: Set<ConnectionID> = []
     /// Bumped by every `close()`: an unlock that finishes after a lock (and maybe a new unlock)
     /// sees the change and drops the store it opened.
     @ObservationIgnored private var session = 0
@@ -698,6 +736,13 @@ final class AppModel {
             Task { await store.close() }
         }
         store = nil
+        if let engine {
+            let earlier = endedSyncs
+            endedSyncs = Task {
+                await engine.close()
+                await earlier?.value
+            }
+        }
         engine = nil
         ledger = LedgerSnapshot()
         selection = nil
@@ -985,6 +1030,8 @@ final class AppModel {
     /// credentials, session and the connection's web data store. Returns an error text or `nil`.
     func removeConnection(_ connection: Connection) async -> String? {
         guard let store else { return String(localized: "MFN ist gesperrt.") }
+        removingConnections.insert(connection.id)
+        defer { removingConnections.remove(connection.id) }
         presenter.cancel(connection: connection.id)
         await engine?.unregister(connection.id)
         if let accountID = selectedAccountID, account(accountID)?.connectionID == connection.id {
@@ -1029,6 +1076,8 @@ final class AppModel {
         } catch {
             return .failed(String(localized: "Keine Sicherung möglich, nichts geändert: \(String(describing: error))"))
         }
+        removingConnections.insert(source.id)
+        defer { removingConnections.remove(source.id) }
         // No sync may write into either connection while they are merged (unregister waits for a running one).
         await engine?.unregister(source.id)
         await engine?.unregister(target.id)
@@ -1159,16 +1208,46 @@ final class AppModel {
         }
     }
 
-    /// "Zugangsdaten ändern…": stores the new credentials; the next login uses them.
-    func updateCredentials(_ credentials: BankCredentials, for connection: Connection) throws {
-        // v12: new credentials always mean a new consent: a stored consent the bank rejected would
-        // otherwise be sent again and the new login never used.
-        if connection.connectorID == .yaxi {
-            try YAXISetup.forgetConsent(of: connection.id)
+    /// "Zugangsdaten ändern…": stores the new credentials; the next login uses them. A running sync
+    /// of the bank is stopped first (it still works with the old ones). Cancelling the task stops
+    /// the change until `willWrite`; after it the change goes through.
+    func updateCredentials(
+        _ credentials: BankCredentials, for connection: Connection, willWrite: @escaping @MainActor @Sendable () -> Void
+    ) async throws {
+        let session = lockSession
+        guard let engine, let store, !isStale(session) else { throw CredentialsChangeError.locked }
+        // Syncs from before the last lock belong to an engine that is gone.
+        await endedSyncs?.value
+        let credentialStore = self.credentialStore
+        // Keychain access runs off the main actor.
+        try await engine.whileStopped(connection.id) {
+            let exists = await store.snapshot().connections.contains { $0.id == connection.id }
+            try await self.startCredentialsWrite(connection.id, exists: exists, session: session, willWrite: willWrite)
+            // First: if this fails, a login the bank rejected stays blocked.
+            try credentialStore.set(credentials, for: connection.id)
+            // v12: new credentials always mean a new consent: a stored consent the bank rejected
+            // would otherwise be sent again and the new login never used.
+            if connection.connectorID == .yaxi {
+                try YAXISetup.forgetConsent(of: connection.id)
+            }
+            // New credentials lift the block after a rejected login (no retry with the old ones).
+            await engine.credentialsChanged(connection.id)
         }
-        try credentialStore.set(credentials, for: connection.id)
-        // New credentials lift the block after a rejected login (no retry with the old ones).
-        if let engine { Task { await engine.credentialsChanged(connection.id) } }
+    }
+
+    enum CredentialsChangeError: Error {
+        case locked, removed
+    }
+
+    /// Last check before the write. In one step on the main actor, where locking, removing and
+    /// "Abbrechen" happen too.
+    private func startCredentialsWrite(
+        _ id: ConnectionID, exists: Bool, session: Int, willWrite: @MainActor @Sendable () -> Void
+    ) throws {
+        try Task.checkCancellation()
+        guard !isStale(session) else { throw CredentialsChangeError.locked }
+        guard exists, !removingConnections.contains(id) else { throw CredentialsChangeError.removed }
+        willWrite()
     }
 
     func toggleSidebar() {
@@ -2261,7 +2340,7 @@ final class AppModel {
     /// Overview: newest transactions of all visible accounts (the index is built without hidden ones).
     var latestOverall: [MFNCore.Transaction] { index.latestOverall }
 
-    /// Overview → list: opens the account and selects the transaction (the inspector follows).
+    /// Overview → list: opens the account and selects the transaction (the inspector follows, unless the user closed it).
     func reveal(_ transaction: MFNCore.Transaction) {
         // A kept search or filter could hide the row: start from the unfiltered list.
         ledgerQuery.resetFilters()

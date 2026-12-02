@@ -434,6 +434,57 @@ private struct ExpiredSessionConnector: BankConnector {
     func securities(for account: Account) async throws -> [SecurityPosition] { [] }
 }
 
+private actor FlagBox {
+    private(set) var values: [Bool] = []
+    private(set) var ended = 0
+    func add(_ value: Bool) { values.append(value) }
+    func end() { ended += 1 }
+}
+
+/// Records whether the sync was started by the user; optionally runs until it is cancelled.
+private struct FlagConnector: BankConnector {
+    let id: ConnectorID = .mock
+    let seen: FlagBox
+    var waits = false
+
+    func accounts() async throws -> [Account] {
+        await seen.add(AuthInteraction.isUserStarted)
+        if waits {
+            do { try await Task.sleep(for: .seconds(60)) } catch {
+                await seen.end()
+                throw ConnectorError.cancelled
+            }
+        }
+        return []
+    }
+    func balance(for account: Account) async throws -> Balance { Balance(bookedCents: 0, asOf: Date()) }
+    func transactions(for account: Account, since: Date?) async throws -> [Transaction] { [] }
+    func cardStatements(for account: Account) async throws -> [CardStatement] { [] }
+    func securities(for account: Account) async throws -> [SecurityPosition] { [] }
+}
+
+private actor Gate {
+    private(set) var isOpen = false
+    func open() { isOpen = true }
+}
+
+/// Needs an approval in every sync; waits for the gate first.
+private struct ApprovalConnector: BankConnector {
+    let id: ConnectorID = .mock
+    let seen: FlagBox
+    let gate: Gate
+
+    func accounts() async throws -> [Account] {
+        await seen.add(AuthInteraction.isUserStarted)
+        while await !gate.isOpen { try await Task.sleep(for: .milliseconds(5)) }
+        throw ConnectorError.authRequired(.pushConfirm(message: "Bitte freigeben"))
+    }
+    func balance(for account: Account) async throws -> Balance { Balance(bookedCents: 0, asOf: Date()) }
+    func transactions(for account: Account, since: Date?) async throws -> [Transaction] { [] }
+    func cardStatements(for account: Account) async throws -> [CardStatement] { [] }
+    func securities(for account: Account) async throws -> [SecurityPosition] { [] }
+}
+
 @Suite struct AutomaticSyncLoginTests {
     let connection = Connection(id: "c1", connectorID: .mock, displayName: "Test")
 
@@ -471,6 +522,74 @@ private struct ExpiredSessionConnector: BankConnector {
         try await engine.register(connection, connector: ExpiredSessionConnector(logins: logins))
         await engine.syncAll(trigger: .unlock)
         #expect(await logins.count == 1)
+    }
+
+    @Test func onlyAManualSyncIsUserStarted() async throws {
+        for (trigger, expected) in [(SyncEngine.Trigger.manual, true), (.unlock, false), (.automatic, false)] {
+            let seen = FlagBox()
+            let engine = SyncEngine(store: InMemoryLedgerStore())
+            try await engine.register(connection, connector: FlagConnector(seen: seen))
+            await engine.sync("c1", trigger: trigger)
+            #expect(await seen.values == [expected])
+        }
+    }
+
+    @Test func changingAccessStopsTheSyncAndBlocksNewOnes() async throws {
+        let seen = FlagBox()
+        let store = InMemoryLedgerStore()
+        let engine = SyncEngine(store: store)
+        try await engine.register(connection, connector: FlagConnector(seen: seen, waits: true))
+        let before = SyncState(phase: .failed(.bankUnavailable), lastSuccess: Date(timeIntervalSince1970: 1_000), consecutiveFailures: 1)
+        try await store.setSyncState(before, for: "c1")
+        let sync = Task { await engine.sync("c1", trigger: .manual) }
+        while await seen.values.isEmpty { await Task.yield() }
+
+        await engine.whileStopped("c1") {
+            // Not a cancel by the user, which would stop the automatic syncs.
+            #expect(await store.syncState(for: "c1") == before)
+            #expect(await seen.ended == 1, "the running sync ended before the change")
+            await engine.sync("c1", trigger: .manual)
+            #expect(await seen.values.count == 1, "no sync starts during the change")
+        }
+        await sync.value
+
+        let next = Task { await engine.sync("c1", trigger: .manual) }
+        while await seen.values.count < 2 { await Task.yield() }
+        next.cancel()
+        await next.value
+        #expect(await store.syncState(for: "c1").phase == .failed(.cancelled), "the user's own cancel still counts")
+    }
+
+    @Test func closingWaitsForSyncsAndStartsNoMore() async throws {
+        let seen = FlagBox()
+        let engine = SyncEngine(store: InMemoryLedgerStore())
+        try await engine.register(connection, connector: FlagConnector(seen: seen, waits: true))
+        let sync = Task { await engine.sync("c1", trigger: .manual) }
+        while await seen.values.isEmpty { await Task.yield() }
+        await engine.close()
+        #expect(await seen.ended == 1)
+        await sync.value
+        await engine.sync("c1", trigger: .manual)
+        #expect(await seen.values.count == 1)
+    }
+
+    /// ⌘R (twice) during an unlock sync that ends with a due approval: one manual sync follows.
+    @Test func manualRequestDuringAnUnlockSyncIsFollowedUpOnce() async throws {
+        let seen = FlagBox()
+        let gate = Gate()
+        let engine = SyncEngine(store: InMemoryLedgerStore())
+        try await engine.register(connection, connector: ApprovalConnector(seen: seen, gate: gate))
+        let unlock = Task { await engine.sync("c1", trigger: .unlock) }
+        while await seen.values.isEmpty { await Task.yield() }
+        let first = Task { await engine.sync("c1", trigger: .manual) }
+        let second = Task { await engine.sync("c1", trigger: .manual) }
+        // Both have joined the running sync.
+        try await Task.sleep(for: .milliseconds(100))
+        await gate.open()
+        await unlock.value
+        await first.value
+        await second.value
+        #expect(await seen.values == [false, true])
     }
 
     @Test func flagReachesTasksStartedInsideConnectors() async {

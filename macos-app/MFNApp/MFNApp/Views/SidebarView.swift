@@ -277,11 +277,10 @@ struct SidebarView: View {
     }
 }
 
-/// Info symbol next to "Banken": hovering (or clicking) shows how to reorder and collapse in a
-/// popover; a tooltip would cut the text short.
+/// Info symbol next to "Banken": a click shows how to reorder and collapse in a popover; a tooltip
+/// would cut the text short. Not on hover: it would cover the list when the pointer only passes.
 private struct ReorderInfoButton: View {
     @State private var shown = false
-    @State private var hoverTask: Task<Void, Never>?
 
     var body: some View {
         Button {
@@ -294,14 +293,7 @@ private struct ReorderInfoButton: View {
         .buttonStyle(.borderless)
         .accessibilityLabel("Banken und Konten sortieren, Symbole erklärt")
         .accessibilityHint("Halte die Befehlstaste gedrückt und ziehe eine Bank oder ein Konto. Alternativ: Aktionen „Bank nach oben“ und „nach unten“ im Kontextmenü oder in den Aktionen der Bank.")
-        .onHover { inside in
-            hoverTask?.cancel()
-            guard inside else { return }
-            hoverTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(400))
-                if !Task.isCancelled { shown = true }
-            }
-        }
+        .help("Banken und Konten sortieren, Symbole erklärt")
         .popover(isPresented: $shown, arrowEdge: .trailing) {
             // Own text styles: the popover would otherwise inherit the sidebar header's (small, grey,
             // one line).
@@ -630,15 +622,16 @@ private struct ConnectionHeader: View {
         .help(syncHelp)
         // The state is only an icon here: VoiceOver hears when a bank fails or needs a login.
         .onChange(of: state.phase) { old, new in
-            guard let message = Self.announcement(for: new, bank: connection.displayName), old != new else { return }
+            guard let message = Self.announcement(for: new, of: connection), old != new else { return }
             AccessibilityNotification.Announcement(message).post()
         }
     }
 
-    static func announcement(for phase: SyncState.Phase, bank: String) -> String? {
-        switch phase {
+    static func announcement(for phase: SyncState.Phase, of connection: Connection) -> String? {
+        let bank = connection.displayName
+        return switch phase {
         case let .failed(error): String(localized: "\(bank): Abgleich fehlgeschlagen. \(error.description)")
-        case .waitingForApproval: String(localized: "\(bank): Anmeldung nötig")
+        case let .waitingForApproval(challenge): connection.approvalReason(challenge) ?? String(localized: "\(bank): Anmeldung nötig")
         case .storeFailed: String(localized: "\(bank): Speichern fehlgeschlagen")
         case .idle, .syncing: nil
         }
@@ -659,11 +652,11 @@ private struct ConnectionHeader: View {
             ProgressView().controlSize(.mini)
                 .help("Abgleich läuft")
                 .accessibilityLabel("Abgleich läuft")
-        case .waitingForApproval:
+        case let .waitingForApproval(challenge):
             Image(systemName: "person.badge.key")
                 .foregroundStyle(.orange)
-                .help("Anmeldung nötig – „Jetzt anmelden“ oder abgleichen")
-                .accessibilityLabel("Anmeldung nötig")
+                .help(connection.approvalReason(challenge) ?? String(localized: "Anmeldung nötig – „Jetzt anmelden“ oder abgleichen"))
+                .accessibilityLabel(connection.approvalReason(challenge) ?? String(localized: "Anmeldung nötig"))
         case let .failed(error):
             // Not the triangle: that marks an exceeded budget (shape, not only colour).
             Image(systemName: "xmark.octagon.fill")

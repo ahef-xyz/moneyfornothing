@@ -88,27 +88,39 @@ enum CategoryFormat {
 /// "ähnlich") – the source is never shown by colour alone.
 struct CategoryChip: View {
     let transaction: MFNCore.Transaction
+    /// Source and confidence as a tooltip. Off in the transaction list: macOS draws it over the
+    /// row's context menu, and the inspector shows the same.
+    var showsTooltip = true
 
     var body: some View {
         if let category = transaction.categoryID {
-            HStack(spacing: 3) {
-                Image(systemName: category.symbol)
-                    .imageScale(.small)
-                    .accessibilityHidden(true)
-                Text(category.title)
-                if let short = transaction.categorySource?.shortTitle {
-                    Text("· \(short)")
-                }
+            if showsTooltip {
+                chip(category)
+                    .help("\(category.title) · \(CategoryFormat.provenance(transaction))")
+                    .accessibilityElement(children: .combine)
+            } else {
+                chip(category)
+                    .accessibilityElement(children: .combine)
             }
-            .font(.caption)
-            .lineLimit(1)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .help("\(category.title) · \(CategoryFormat.provenance(transaction))")
-            .accessibilityElement(children: .combine)
         }
+    }
+
+    private func chip(_ category: CategoryID) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: category.symbol)
+                .imageScale(.small)
+                .accessibilityHidden(true)
+            Text(category.title)
+            if let short = transaction.categorySource?.shortTitle {
+                Text("· \(short)")
+            }
+        }
+        .font(.caption)
+        .lineLimit(1)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
     }
 }
 

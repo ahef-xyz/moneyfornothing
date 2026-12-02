@@ -138,15 +138,24 @@ public enum YAXISetup {
 
     /// After the credentials changed: the next sync asks the bank for a new consent with them.
     public static func forgetConsent(of connection: MFNCore.ConnectionID, states: any YAXIStateStore = KeychainYAXIStateStore()) throws {
-        guard var state = try states.state(for: connection) else { return }
-        state.consent = nil
-        try states.set(state, for: connection)
+        try stateLock.withLock {
+            guard var state = try states.state(for: connection) else { return }
+            state.consent = nil
+            state.loginMark = nil
+            state.dueApprovals = nil
+            state.refusedDays = nil
+            state.revision = (state.revision ?? 0) + 1
+            try states.set(state, for: connection)
+        }
     }
 
     /// "Bank entfernen" or a cancelled setup: bank, consent and account list go.
     public static func remove(_ connection: MFNCore.ConnectionID, states: any YAXIStateStore = KeychainYAXIStateStore()) throws {
-        try states.delete(for: connection)
+        try stateLock.withLock { try states.delete(for: connection) }
     }
+
+    /// Keeps a connector's "is this still my state?" and its write together (`YAXIConnector.save`).
+    static let stateLock = NSLock()
 
     /// The bank of an existing connection (for "Zugangsdaten ändern"), `nil` if unknown.
     public static func bank(of connection: MFNCore.ConnectionID, states: any YAXIStateStore = KeychainYAXIStateStore()) -> YAXIBank? {

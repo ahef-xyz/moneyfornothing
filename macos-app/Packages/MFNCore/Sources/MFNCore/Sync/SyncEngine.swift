@@ -42,8 +42,16 @@ public actor SyncEngine {
     private var connectors: [ConnectionID: any BankConnector] = [:]
     /// The running sync per connection. The token tells a finished sync whether the slot is
     /// still its own (after `unregister` + `register` a new sync may hold it).
-    private var running: [ConnectionID: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var running: [ConnectionID: (token: UUID, task: Task<Void, Never>, trigger: Trigger)] = [:]
     private var blockedUntil: [ConnectionID: Date] = [:]
+    /// Connections whose access is being changed (`whileStopped`): no sync starts.
+    private var stopped: [ConnectionID: Int] = [:]
+    /// Syncs that `whileStopped` cancelled (their token): not a failure and not the user's cancel.
+    private var interrupted: Set<UUID> = []
+    /// The last sync per connection that a manual request followed up (its token), so several
+    /// waiting requests start only one.
+    private var followedUp: [ConnectionID: UUID] = [:]
+    private var isClosed = false
     private let afterSync: (@Sendable (ConnectionID) async -> Void)?
 
     /// - Parameter afterSync: Runs after every successful sync of a connection, once its state
@@ -73,6 +81,28 @@ public actor SyncEngine {
         }
     }
 
+    /// Runs `change` (new credentials, a reset consent) while no sync of `id` runs: a running one is
+    /// cancelled and awaited first, so it can neither mix old and new access nor write back what
+    /// `change` removed or report a login rejected with the old credentials afterwards.
+    public func whileStopped(_ id: ConnectionID, _ change: @Sendable () async throws -> Void) async rethrows {
+        stopped[id, default: 0] += 1
+        defer { stopped[id] = stopped[id].flatMap { $0 > 1 ? $0 - 1 : nil } }
+        if let current = running[id] {
+            interrupted.insert(current.token)
+            current.task.cancel()
+            await current.task.value
+        }
+        try await change()
+    }
+
+    /// The app locks: no sync starts anymore. Returns once the running ones have ended.
+    public func close() async {
+        isClosed = true
+        let tasks = running.values.map(\.task)
+        for task in tasks { task.cancel() }
+        for task in tasks { await task.value }
+    }
+
     /// The user saved new credentials for `id`: a login rejected with the old ones
     /// (`failed(.authFailed)`) may be tried again. Other states are left alone.
     public func credentialsChanged(_ id: ConnectionID) async {
@@ -99,18 +129,30 @@ public actor SyncEngine {
     /// The slot is taken before the first suspension point, so concurrent calls never start two
     /// syncs (two logins) of one connection. Cancelling the caller that started the sync cancels
     /// it; callers that joined only stop waiting when it ends.
+    ///
+    /// A manual request that joined a timer or unlock sync (which may not ask the user) is followed
+    /// by one manual sync if an approval is due. Not after a rejected login or a cancel.
     public func sync(_ id: ConnectionID, trigger: Trigger) async {
-        if let task = running[id]?.task {
-            await task.value
+        if let current = running[id] {
+            await current.task.value
+            guard trigger == .manual, current.trigger != .manual, !Task.isCancelled,
+                  case .waitingForApproval = await store.syncState(for: id).phase, !Task.isCancelled
+            else { return }
+            if followedUp[id] == current.token {
+                await running[id]?.task.value
+            } else {
+                followedUp[id] = current.token
+                await sync(id, trigger: .manual)
+            }
             return
         }
-        guard let connector = connectors[id] else { return }
+        guard !isClosed, stopped[id] == nil, let connector = connectors[id] else { return }
 
         let token = UUID()
         let task = Task {
             await self.run(id, connector: connector, trigger: trigger, token: token)
         }
-        running[id] = (token, task)
+        running[id] = (token, task, trigger)
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -119,13 +161,18 @@ public actor SyncEngine {
     }
 
     private func run(_ id: ConnectionID, connector: any BankConnector, trigger: Trigger, token: UUID) async {
-        defer { if running[id]?.token == token { running[id] = nil } }
+        defer {
+            if running[id]?.token == token { running[id] = nil }
+            interrupted.remove(token)
+        }
         guard await shouldRun(id, connectorID: connector.id, trigger: trigger),
               // Unregistered (or cancelled) while the state was read.
               !Task.isCancelled, connectors[id] != nil
         else { return }
         await AuthInteraction.$isAllowed.withValue(trigger.allowsLogin) {
-            await self.perform(id, connector: connector)
+            await AuthInteraction.$isUserStarted.withValue(trigger == .manual) {
+                await self.perform(id, connector: connector, token: token)
+            }
         }
     }
 
@@ -148,8 +195,9 @@ public actor SyncEngine {
         return true
     }
 
-    private func perform(_ id: ConnectionID, connector: any BankConnector) async {
+    private func perform(_ id: ConnectionID, connector: any BankConnector, token: UUID) async {
         var state = await store.syncState(for: id)
+        let previous = state
         let previousSuccess = state.lastSuccess
         state.phase = .syncing
         await saveState(state, for: id)
@@ -173,6 +221,10 @@ public actor SyncEngine {
             // Not a failure: the session ran out and a login needs the user.
             state.phase = .waitingForApproval(challenge)
             Log.sync.notice("Sync \(id.rawValue, privacy: .public): Anmeldung nötig, wartet auf den Nutzer")
+        } catch where interrupted.contains(token) && Self.connectorError(from: error) == .cancelled {
+            // Stopped by `whileStopped`, not by the user: as if this sync had not run.
+            state = previous
+            Log.sync.info("Sync \(id.rawValue, privacy: .public) für eine Änderung am Zugang beendet")
         } catch {
             let connectorError = Self.connectorError(from: error)
             state.phase = .failed(connectorError)
@@ -264,4 +316,7 @@ struct StoreWriteError: Error {
 /// child tasks and `Task {}` started inside connectors.
 public enum AuthInteraction {
     @TaskLocal public static var isAllowed = true
+    /// The user started this sync. `false` for the timer and for the sync after unlocking, where a
+    /// login may ask (`isAllowed`) but nobody asked for a sync of this bank.
+    @TaskLocal public static var isUserStarted = true
 }

@@ -187,6 +187,15 @@ struct LockFooter: View {
     }
 }
 
+extension Connection {
+    /// Why a bank over YAXI waits for the user (new consent or a fetch to approve; the sentence
+    /// names the bank). `nil` for other banks: "Anmeldung nötig" says it all.
+    func approvalReason(_ challenge: AuthChallenge) -> String? {
+        guard connectorID == .yaxi, case let .pushConfirm(message) = challenge else { return nil }
+        return message
+    }
+}
+
 struct MainView: View {
     @Environment(AppModel.self) private var model
 
@@ -195,7 +204,8 @@ struct MainView: View {
         model.snapshot.connections.compactMap { connection in
             switch model.snapshot.syncStates[connection.id]?.phase {
             case .failed: String(localized: "\(connection.displayName): Abgleich fehlgeschlagen")
-            case .waitingForApproval: String(localized: "\(connection.displayName): Anmeldung nötig")
+            case let .waitingForApproval(challenge):
+                connection.approvalReason(challenge) ?? String(localized: "\(connection.displayName): Anmeldung nötig")
             default: nil
             }
         }
@@ -222,7 +232,7 @@ struct MainView: View {
                     ContentUnavailableView("Kein Konto ausgewählt", systemImage: "building.columns")
                 }
             }
-            .inspector(isPresented: $model.showsInspector) {
+            .inspector(isPresented: $model.inspectorShownByUser) {
                 Group {
                     if let item = model.selection, let depot = depotAccount(item) {
                         PositionInspector(account: depot)
@@ -248,7 +258,8 @@ struct MainView: View {
                     .help("Beträge ausblenden (⇧⌘H)")
             }
             ToolbarItem {
-                Button("Details", systemImage: "sidebar.trailing") { model.showsInspector.toggle() }
+                Button(model.showsInspector ? String(localized: "Details ausblenden") : String(localized: "Details einblenden"),
+                       systemImage: "sidebar.trailing") { model.inspectorShownByUser.toggle() }
                     .help("Details ein-/ausblenden (⌥⌘I)")
             }
         }

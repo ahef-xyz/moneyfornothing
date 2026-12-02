@@ -1321,6 +1321,7 @@ struct TransactionRow: View, Equatable {
         if !sub.isEmpty { parts.append(sub) }
         if let category = transaction.categoryID {
             parts.append(model.needsReview(transaction) ? String(localized: "Kategorievorschlag \(category.title)") : String(localized: "Kategorie \(category.title)"))
+            if transaction.categorySource != nil { parts.append(CategoryFormat.provenance(transaction)) }
         }
         if info.isRecurring, status != .cancelled { parts.append(String(localized: "wiederkehrend")) }
         if transaction.isImported { parts.append(String(localized: "importiert")) }
@@ -1365,7 +1366,7 @@ struct TransactionRow: View, Equatable {
                 if model.needsReview(transaction) {
                     SuggestionChip(transaction: transaction, category: category)
                 } else {
-                    CategoryChip(transaction: transaction)
+                    CategoryChip(transaction: transaction, showsTooltip: false)
                 }
             }
             if status != .cancelled, info.isRecurring {

@@ -6,6 +6,7 @@ import RoutexModels
 typealias RXAccount = RoutexModels.Account
 typealias RXTransaction = RoutexModels.Transaction
 typealias RXBalances = RoutexModels.Balances
+typealias RXAccountReference = RoutexModels.AccountReference
 
 /// YAXI models → MFN models (docs/v0.7.0.md section 4). No interpretation beyond the bank's fields.
 enum YAXIMapper {

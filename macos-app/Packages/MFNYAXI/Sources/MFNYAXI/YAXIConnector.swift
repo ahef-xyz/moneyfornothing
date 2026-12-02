@@ -11,6 +11,12 @@ import MFNCore
 /// - `balance(for:)`: one balances call for all accounts per sync.
 /// - `transactions(for:since:)`: one call per account, from `since` (first import: as far back as the
 ///   bank allows, at most `firstImportDays`).
+/// - Balances and transactions may ask for an approval too (some banks want one for transactions),
+///   only in a sync the user started (`AuthInteraction.isUserStarted`). The timer and the sync after
+///   unlocking end with `authRequired`, and contact the bank again only after every call with a due
+///   approval succeeded in a sync the user started (`dueApprovals`, stored before the bank asks).
+/// - The login goes out at most once for the balances and once per account in a sync (YAXI may need
+///   it for each account's approval), plus once for a new consent, and never after a rejection.
 ///
 /// After every call the newest consent replaces the stored one (M0: YAXI rotates it).
 public actor YAXIConnector: BankConnector {
@@ -39,6 +45,25 @@ public actor YAXIConnector: BankConnector {
     private var cachedBackend: (any YAXIBackend)?
     private var session: Data?
     private var balances: RXBalances?
+    /// What the login was sent for in this sync (`Purpose.key`).
+    private var loginsUsed: Set<String> = []
+
+    /// What a call is for: the key for its login limit and its due approval, and a sentence for the
+    /// approval (a sync can ask several times).
+    private struct Purpose {
+        let key: String
+        var topic: String?
+
+        static let consent = Purpose(key: "consent")
+        static let balances = Purpose(key: "balances", topic: String(localized: "Es geht um die Salden deiner Konten.", bundle: .module))
+        static func transactions(_ account: Account) -> Purpose {
+            let name = YAXIConnector.displayText(account.name)
+            return Purpose(key: account.id.rawValue, topic: String(localized: "Es geht um die Umsätze von „\(name)“.", bundle: .module))
+        }
+
+        func prompt(_ text: String) -> String { topic.map { "\($0)\n\(text)" } ?? text }
+    }
+
     /// The connection state for the current sync: every call writes the newest consent back through `save`.
     private var cachedState: YAXIConnectionState?
 
@@ -105,18 +130,21 @@ public actor YAXIConnector: BankConnector {
         balances = nil
         cachedBackend = nil
         cachedState = nil
+        loginsUsed = []
         // Most of this month's free calls are used: only the user starts syncs until next month.
-        if !AuthInteraction.isAllowed, usage.pausesAutomaticSyncs {
+        if !Self.isUserStarted, usage.pausesAutomaticSyncs {
             Self.log.notice("YAXI: Kontingent fast verbraucht, automatischer Abgleich pausiert")
             throw ConnectorError.rateLimited(retryAfter: usage.untilNextMonth)
         }
         var state = try loadState()
+        if state.loginMark == .rejected { throw ConnectorError.authFailed }
+        if state.dueApprovals?.isEmpty == false, !Self.isUserStarted { throw ConnectorError.authRequired(Self.approvalNeeded(state)) }
         if let consent = state.consent {
             if let fetched = state.accountsFetchedAt, now().timeIntervalSince(fetched) < Self.accountsMaxAge, !state.accounts.isEmpty {
                 return state.accounts.map(\.account)
             }
             do {
-                let outcome = try await backend().accounts(consent: consent, session: nil, userInSession: AuthInteraction.isAllowed)
+                let outcome = try await backend().accounts(consent: consent, session: nil, userInSession: Self.isUserStarted)
                 return try store(accounts: outcome, in: &state)
             } catch {
                 guard YAXIErrors.map(error) == .consentNeeded else { throw connectorError(error) }
@@ -133,10 +161,11 @@ public actor YAXIConnector: BankConnector {
         var state = try loadState()
         if balances == nil {
             let references = state.accounts.compactMap(YAXIMapper.accountReference)
-            let outcome = try await call(&state) { backend, consent, session, inSession in
+            balances = try await call(&state, purpose: .balances) { backend, consent, session, inSession in
                 try await backend.balances(consent: consent, accounts: references, session: session, userInSession: inSession)
+            } interactive: { backend, access, session in
+                try await backend.balances(access: access, accounts: references, session: session)
             }
-            balances = outcome
         }
         guard let balances else { throw ConnectorError.formatChanged(detail: "YAXI Saldo fehlt") }
         return try YAXIMapper.balance(balances, for: known, asOf: now())
@@ -148,20 +177,25 @@ public actor YAXIConnector: BankConnector {
         guard let reference = YAXIMapper.accountReference(known) else { throw ConnectorError.unsupportedAccount }
         let today = BankDay(now())
         var from = since.map(BankDay.init) ?? today.adding(days: -Self.firstImportDays)
+        let purpose = Purpose.transactions(known.account)
+        let fallback = today.adding(days: -Self.fallbackDays)
+        // Only a period at least as long as one this account's bank already refused after a login.
+        if let refused = state.refusedDays?[purpose.key], from.days(to: today) >= refused { from = fallback }
 
         let items: [RXTransaction]
         do {
-            items = try await call(&state) { [from] backend, consent, session, inSession in
-                try await backend.transactions(consent: consent, account: reference, from: from, session: session, userInSession: inSession)
-            }
+            items = try await loadTransactions(reference, from: from, purpose: purpose, &state)
         } catch YAXIFailure.periodOutOfBounds {
-            let fallback = today.adding(days: -Self.fallbackDays)
             guard fallback > from else { throw ConnectorError.formatChanged(detail: "YAXI Zeitraum abgelehnt") }
             Self.log.info("YAXI: Zeitraum zu lang, \(Self.fallbackDays, privacy: .public) Tage")
-            from = fallback
-            items = try await call(&state) { [from] backend, consent, session, inSession in
-                try await backend.transactions(consent: consent, account: reference, from: from, session: session, userInSession: inSession)
+            // The login is not sent a second time for this account. If the bank wants it again, the
+            // sync ends and the user's next one starts with the short period.
+            if loginsUsed.contains(purpose.key) {
+                state.refusedDays = (state.refusedDays ?? [:]).merging([purpose.key: from.days(to: today)]) { _, new in new }
+                try save(state)
             }
+            from = fallback
+            items = try await loadTransactions(reference, from: from, purpose: purpose, &state)
         }
 
         let mapped = try items.map { item throws(ConnectorError) in try YAXIMapper.transaction(item, account: known.account, today: today) }
@@ -169,6 +203,16 @@ public actor YAXIConnector: BankConnector {
         let filtered = mapped.filter { $0.status == .pending || $0.effectiveDate >= from }
         Self.log.info("YAXI: \(filtered.count, privacy: .public) Umsätze")
         return Transaction.uniquingIDs(filtered)
+    }
+
+    private func loadTransactions(
+        _ reference: RXAccountReference, from: BankDay, purpose: Purpose, _ state: inout YAXIConnectionState
+    ) async throws(YAXIFailure) -> [RXTransaction] {
+        try await call(&state, purpose: purpose) { backend, consent, session, inSession in
+            try await backend.transactions(consent: consent, account: reference, from: from, session: session, userInSession: inSession)
+        } interactive: { backend, access, session in
+            try await backend.transactions(access: access, account: reference, from: from, session: session)
+        }
     }
 
     public func cardStatements(for account: Account) async throws -> [CardStatement] {
@@ -196,30 +240,125 @@ public actor YAXIConnector: BankConnector {
         }
     }
 
-    /// A call with the stored consent. Keeps the newest consent and session; a consent that needs the
-    /// user again mid-sync ends the sync (`sessionExpired`) and is dropped, so the next sync asks.
+    private static var isUserStarted: Bool { AuthInteraction.isAllowed && AuthInteraction.isUserStarted }
+
+    /// A call with the stored consent. Keeps the newest consent and session. In a sync the user
+    /// started the bank's questions go through the presenter; otherwise a call that needs the user
+    /// ends with `authRequired`. The consent stays: the bank may only want this one call approved.
     private func call<Payload: Sendable>(
-        _ state: inout YAXIConnectionState,
-        _ body: @Sendable (any YAXIBackend, Data, Data?, Bool) async throws -> YAXIOutcome<Payload>
+        _ state: inout YAXIConnectionState, purpose: Purpose,
+        refresh: @Sendable (any YAXIBackend, Data, Data?, Bool) async throws -> YAXIOutcome<Payload>,
+        interactive: @Sendable (any YAXIBackend, YAXIAccess, Data?) async throws -> YAXIStep<Payload>
     ) async throws(YAXIFailure) -> Payload {
         guard let consent = state.consent else { throw .connector(.sessionExpired) }
         do {
-            let outcome = try await body(try backend(), consent, session, AuthInteraction.isAllowed)
-            session = outcome.session ?? session
-            if let newer = outcome.consent, newer != state.consent {
-                state.consent = newer
-                try save(state)
+            let outcome: YAXIOutcome<Payload>
+            if Self.isUserStarted, presenter != nil {
+                outcome = try await askingUser(&state, consent: consent, purpose: purpose, interactive)
+            } else {
+                outcome = try await refresh(try backend(), consent, session, Self.isUserStarted)
             }
+            // Only this call's approval: others of the sync may still be due.
+            Self.setDue(false, purpose, in: &state)
+            session = outcome.session ?? session
+            if let newer = outcome.consent { state.consent = newer }
+            if state != cachedState { try save(state) }
             return outcome.payload
         } catch {
-            let failure = YAXIErrors.map(error)
-            if failure == .consentNeeded {
-                state.consent = nil
+            var failure = YAXIErrors.map(error)
+            if failure == .consentNeeded { failure = .connector(.authRequired(Self.approvalNeeded(state))) }
+            if case .connector(.authRequired) = failure {
+                // Kept across locks (the sync state is not): unlocking must not ask again and again.
+                Self.setDue(true, purpose, in: &state)
                 try save(state)
-                throw .connector(.sessionExpired)
             }
             throw failure
         }
+    }
+
+    private static func setDue(_ due: Bool, _ purpose: Purpose, in state: inout YAXIConnectionState) {
+        var all = state.dueApprovals ?? []
+        if due { all.insert(purpose.key) } else { all.remove(purpose.key) }
+        state.dueApprovals = all.isEmpty ? nil : all
+    }
+
+    /// An interactive call with the stored consent. If YAXI needs the login for the bank's question
+    /// (`interruptError`), the same call runs once more with it, once per `purpose` and sync. Only
+    /// then: a rejected login or any other error is never retried (the bank could block the access).
+    private func askingUser<Payload: Sendable>(
+        _ state: inout YAXIConnectionState, consent: Data, purpose: Purpose,
+        _ interactive: @Sendable (any YAXIBackend, YAXIAccess, Data?) async throws -> YAXIStep<Payload>
+    ) async throws -> YAXIOutcome<Payload> {
+        do {
+            let first = try await interactive(try backend(), .consent(consent), session)
+            if case .dialog = first {
+                // Before asking: locking while the approval is open loses the sync's result.
+                Self.setDue(true, purpose, in: &state)
+                try save(state)
+            }
+            return try await drive(first, for: purpose)
+        } catch {
+            guard YAXIErrors.map(error) == .consentNeeded, !loginsUsed.contains(purpose.key) else { throw error }
+        }
+        loginsUsed.insert(purpose.key)
+        Self.log.info("YAXI: Abruf braucht die Anmeldung")
+        // A fresh start: the session belongs to the call that was interrupted.
+        session = nil
+        let bank = state.bank
+        do {
+            return try await driveWithLogin(&state, for: purpose) { backend, login in
+                try await interactive(backend, .login(bank: bank, login, consent: consent), nil)
+            }
+        } catch {
+            // Interrupted even with the login: this consent is of no use, the user's next sync
+            // asks for a new one.
+            if YAXIErrors.map(error) == .consentNeeded { state.consent = nil }
+            throw error
+        }
+    }
+
+    /// The only place that sends the bank login. What happened to it is stored before and after,
+    /// because locking the app can lose the result of the sync.
+    private func driveWithLogin<Payload: Sendable>(
+        _ state: inout YAXIConnectionState, for purpose: Purpose,
+        _ start: @Sendable (any YAXIBackend, YAXILogin) async throws -> YAXIStep<Payload>
+    ) async throws -> YAXIOutcome<Payload> {
+        try Task.checkCancellation()
+        if state.loginMark == .rejected { throw ConnectorError.authFailed }
+        if state.loginMark == .sent, !Self.isUserStarted { throw ConnectorError.authRequired(Self.approvalNeeded(state)) }
+        guard let login = try await login() else { throw ConnectorError.authRequired(Self.approvalNeeded(state)) }
+        // The YAXI key may have been replaced or removed while an approval was open.
+        cachedBackend = nil
+        let backend = try backend()
+        try Task.checkCancellation()
+        state.loginMark = .sent
+        // Until the caller has the result of this call (`setDue(false, …)`).
+        Self.setDue(true, purpose, in: &state)
+        try save(state)
+        do {
+            let first = try await start(backend, login)
+            // The bank answered: the login was not rejected (so far).
+            state.loginMark = nil
+            try save(state)
+            return try await drive(first, for: purpose)
+        } catch {
+            switch YAXIErrors.map(error) {
+            case .connector(.authFailed): state.loginMark = .rejected
+            case .periodOutOfBounds, .consentNeeded: state.loginMark = nil
+            case .connector: break
+            }
+            // `save` logs its failure. The bank's answer must reach the engine either way: it
+            // blocks a rejected login too, and the stored due approval still holds back the timer
+            // and the sync after unlocking.
+            try? save(state)
+            throw error
+        }
+    }
+
+    private static func approvalNeeded(_ state: YAXIConnectionState) -> AuthChallenge {
+        .pushConfirm(message: state.consent == nil
+            ? String(localized: "\(state.bankName) braucht eine neue Freigabe.", bundle: .module)
+            : String(localized: "\(state.bankName) braucht eine Freigabe für den Abruf. Starte den Abgleich von Hand.", bundle: .module))
     }
 
     private func store(accounts outcome: YAXIOutcome<[RXAccount]>, in state: inout YAXIConnectionState) throws -> [Account] {
@@ -227,6 +366,10 @@ public actor YAXIConnector: BankConnector {
         if let consent = outcome.consent { state.consent = consent }
         let known = outcome.payload.compactMap { YAXIMapper.account($0, connection: connectionID) }
         state.accounts = known
+        // An account the bank no longer lists has no call that could clear its approval.
+        let current = Set(known.map(\.account.id.rawValue)).union([Purpose.consent.key, Purpose.balances.key])
+        let due = state.dueApprovals?.intersection(current) ?? []
+        state.dueApprovals = due.isEmpty ? nil : due
         state.accountsFetchedAt = now()
         try save(state)
         Self.log.notice("YAXI: \(known.count, privacy: .public) Konten")
@@ -236,23 +379,27 @@ public actor YAXIConnector: BankConnector {
     // MARK: - New consent
 
     private func newConsent(_ state: inout YAXIConnectionState) async throws -> [Account] {
-        let reason = AuthChallenge.pushConfirm(message: String(localized: "\(state.bankName) braucht eine neue Freigabe.", bundle: .module))
+        let reason = Self.approvalNeeded(state)
         guard AuthInteraction.isAllowed, presenter != nil else { throw ConnectorError.authRequired(reason) }
-        guard let login = try await login() else { throw ConnectorError.authRequired(reason) }
         Self.log.info("YAXI: neue Freigabe")
         let bank = state.bank
         let outcome: YAXIOutcome<[RXAccount]>
         do {
-            outcome = try await drive(try await backend().consent(bank: bank, login: login))
+            outcome = try await driveWithLogin(&state, for: .consent) { backend, login in
+                try await backend.consent(bank: bank, login: login)
+            }
         } catch {
             throw connectorError(error)
         }
         guard outcome.consent != nil else { throw ConnectorError.formatChanged(detail: "yaxi: keine Freigabe erhalten") }
+        // A fresh approval may open the long period again.
+        state.refusedDays = nil
+        Self.setDue(false, .consent, in: &state)
         return try store(accounts: outcome, in: &state)
     }
 
     /// Answers the bank's questions through the presenter until the call is done.
-    private func drive<Payload: Sendable>(_ first: YAXIStep<Payload>) async throws -> YAXIOutcome<Payload> {
+    private func drive<Payload: Sendable>(_ first: YAXIStep<Payload>, for purpose: Purpose) async throws -> YAXIOutcome<Payload> {
         var step = first
         while true {
             switch step {
@@ -260,26 +407,26 @@ public actor YAXIConnector: BankConnector {
                 return outcome
             case let .dialog(dialog, next):
                 if case .poll = dialog.input {
-                    step = try await poll(dialog, next: next)
+                    step = try await poll(dialog, for: purpose, next: next)
                 } else {
-                    step = try await next(try await answer(dialog))
+                    step = try await next(try await answer(dialog, for: purpose))
                 }
             }
         }
     }
 
-    private func answer(_ dialog: YAXIDialog) async throws -> YAXIAnswer {
+    private func answer(_ dialog: YAXIDialog, for purpose: Purpose) async throws -> YAXIAnswer {
         let message = dialog.message.map(Self.displayText).flatMap { $0.isEmpty ? nil : $0 }
         switch dialog.input {
         case .poll:
             return .confirmed // handled by `poll`
         case .confirm:
-            let response = try await present(.pushConfirm(message: message ?? Self.defaultApprovalMessage))
+            let response = try await present(.pushConfirm(message: purpose.prompt(message ?? Self.defaultApprovalMessage)))
             guard response == .confirmed else { throw ConnectorError.cancelled }
             return .confirmed
         case let .field(secret, minLength, maxLength):
             let length = minLength != nil && minLength == maxLength ? maxLength ?? 0 : 0
-            let prompt = message ?? (dialog.image == nil ? (secret ? "PIN" : "TAN") : String(localized: "Gib die TAN zur Grafik ein.", bundle: .module))
+            let prompt = purpose.prompt(message ?? (dialog.image == nil ? (secret ? "PIN" : "TAN") : String(localized: "Gib die TAN zur Grafik ein.", bundle: .module)))
             let challenge: AuthChallenge
             if let image = dialog.image {
                 // v12: photoTAN or chipTAN optic.
@@ -299,7 +446,7 @@ public actor YAXIConnector: BankConnector {
             if options.count == 1, let only = options.first { return .text(only.key) }
             guard !options.isEmpty else { throw ConnectorError.formatChanged(detail: "yaxi selection dialog") }
             let choices = options.map { AuthOption(key: $0.key, label: Self.displayText($0.label), detail: $0.detail.map(Self.displayText)) }
-            guard case let .code(key) = try await present(.choice(prompt: message ?? String(localized: "Bitte wähle aus.", bundle: .module), options: choices)),
+            guard case let .code(key) = try await present(.choice(prompt: purpose.prompt(message ?? String(localized: "Bitte wähle aus.", bundle: .module)), options: choices)),
                   options.contains(where: { $0.key == key }) else { throw ConnectorError.cancelled }
             return .text(key)
         case let .redirect(url):
@@ -307,7 +454,7 @@ public actor YAXIConnector: BankConnector {
             // v12: a completion with MFN's own scheme opens the system's login window (the bank's
             // page, its own cookies only for this login), not the app's web view (AuthChallengeSheet).
             let request = WebLoginRequest(url: url, completion: .urlPrefix(RoutexBackend.redirectURI), cookieDomains: [],
-                                          message: String(localized: "Melde dich auf der Seite deiner Bank an und gib den Zugriff frei. MFN sieht dabei weder deine Zugangsdaten noch die Seite.", bundle: .module))
+                                          message: purpose.prompt(String(localized: "Melde dich auf der Seite deiner Bank an und gib den Zugriff frei. MFN sieht dabei weder deine Zugangsdaten noch die Seite.", bundle: .module)))
             _ = try await present(.webLogin(request))
             return .confirmed
         }
@@ -316,10 +463,10 @@ public actor YAXIConnector: BankConnector {
     /// Decoupled approval: the sheet stays open while MFN asks the bank again; "Ich habe bestätigt" asks
     /// at once (and shows the sheet again if the bank has not seen the approval yet), closing it cancels.
     private func poll<Payload: Sendable>(
-        _ dialog: YAXIDialog, next: @escaping @Sendable (YAXIAnswer) async throws -> YAXIStep<Payload>
+        _ dialog: YAXIDialog, for purpose: Purpose, next: @escaping @Sendable (YAXIAnswer) async throws -> YAXIStep<Payload>
     ) async throws -> YAXIStep<Payload> {
         let message = dialog.message.map(Self.displayText).flatMap { $0.isEmpty ? nil : $0 } ?? Self.defaultApprovalMessage
-        let challenge = AuthChallenge.decoupled(message: message, pollInterval: Self.minimumPollInterval)
+        let challenge = AuthChallenge.decoupled(message: purpose.prompt(message), pollInterval: Self.minimumPollInterval)
         guard let presenter else { throw ConnectorError.authRequired(challenge) }
         let signal = ApprovalSignal()
         func show() -> Task<Void, Never> {
@@ -384,14 +531,25 @@ public actor YAXIConnector: BankConnector {
     }
 
     private func save(_ state: YAXIConnectionState) throws(YAXIFailure) {
+        let isCurrent: Bool
         do {
-            try states.set(state, for: connectionID)
-            cachedState = state
+            isCurrent = try YAXISetup.stateLock.withLock {
+                guard let stored = try states.state(for: connectionID), stored.revision == state.revision else { return false }
+                try states.set(state, for: connectionID)
+                return true
+            }
         } catch {
             cachedState = nil
             Self.log.error("YAXI: Zustand nicht gespeichert")
             throw .connector(.formatChanged(detail: "yaxi state"))
         }
+        // The credentials changed or the bank was removed meanwhile: this sync is from before.
+        guard isCurrent else {
+            cachedState = nil
+            Self.log.notice("YAXI: Zugang inzwischen geändert, Abgleich beendet")
+            throw .connector(.cancelled)
+        }
+        cachedState = state
     }
 
     /// Like `known`, but loads the account list first when this connector has not seen it yet.

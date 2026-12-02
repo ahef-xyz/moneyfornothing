@@ -916,15 +916,16 @@ private struct BankOverviewHeader: View {
         }
         // The state changes on its own: VoiceOver hears problems without looking for them.
         .onChange(of: state.phase) { _, phase in
-            if let text = Self.announcement(phase, bank: connection.displayName) {
+            if let text = Self.announcement(phase, of: connection) {
                 AccessibilityNotification.Announcement(text).post()
             }
         }
     }
 
-    private static func announcement(_ phase: SyncState.Phase, bank: String) -> String? {
-        switch phase {
-        case .waitingForApproval: String(localized: "\(bank): Anmeldung nötig")
+    private static func announcement(_ phase: SyncState.Phase, of connection: Connection) -> String? {
+        let bank = connection.displayName
+        return switch phase {
+        case let .waitingForApproval(challenge): connection.approvalReason(challenge) ?? String(localized: "\(bank): Anmeldung nötig")
         case let .failed(error): String(localized: "\(bank): Fehler – \(error.description)")
         case .storeFailed: String(localized: "\(bank): Speichern fehlgeschlagen")
         case .idle, .syncing: nil
@@ -971,9 +972,10 @@ private struct BankOverviewHeader: View {
                 Text("Abgleich läuft")
             }
             .accessibilityElement(children: .combine)
-        case .waitingForApproval:
+        case let .waitingForApproval(challenge):
             Label {
-                Text(hasOpenApproval ? String(localized: "Anmeldung nötig – bitte in der \(connection.displayName)-App freigeben") : String(localized: "Anmeldung nötig"))
+                Text(hasOpenApproval ? String(localized: "Anmeldung nötig – bitte in der \(connection.displayName)-App freigeben")
+                     : connection.approvalReason(challenge) ?? String(localized: "Anmeldung nötig"))
             } icon: {
                 Image(systemName: "person.badge.key").foregroundStyle(.orange)
             }

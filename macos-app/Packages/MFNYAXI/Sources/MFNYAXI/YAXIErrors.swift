@@ -1,5 +1,6 @@
 import Foundation
 import MFNCore
+import RoutexClient
 import RoutexModels
 import RoutexSettlement
 
@@ -24,10 +25,22 @@ enum YAXIErrors {
             return .connector(connector)
         case let routex as RoutexError:
             return map(routex)
-        case is KeySettlementError:
+        case let settlement as KeySettlementError:
+            // The service is busy or down: nothing was attested, nothing is sent, a later sync may try.
+            switch settlementStatus(settlement) {
+            case 429: return .connector(.rateLimited(retryAfter: accessExceededRetry))
+            case let status? where (500...599).contains(status): return .connector(.bankUnavailable)
+            default: break
+            }
             // The enclave did not prove what it runs: never fall back, never send anything.
             YAXIMapper.log.error("YAXI: Attestierung fehlgeschlagen")
             return .connector(.formatChanged(detail: "yaxi attestation"))
+        // YAXI's transport wraps every network error, also a cancelled request.
+        case let HTTPError.transportFailure(underlying):
+            if underlying is CancellationError { return .connector(.cancelled) }
+            return .connector((underlying as? URLError)?.code == .cancelled ? .cancelled : .bankUnavailable)
+        case HTTPError.noResponse:
+            return .connector(.bankUnavailable)
         case is CancellationError:
             return .connector(.cancelled)
         case let urlError as URLError:
@@ -36,6 +49,16 @@ enum YAXIErrors {
             YAXIMapper.log.error("YAXI: unerwarteter Fehler \(String(describing: type(of: error)), privacy: .public)")
             return .connector(.formatChanged(detail: "yaxi"))
         }
+    }
+
+    /// HTTP status of a refused key settlement. routex-client-swift 0.6.2 (pinned) only has it as
+    /// text: "settlement HTTP <status>: <body>". The body is never read or logged.
+    private static func settlementStatus(_ error: KeySettlementError) -> Int? {
+        let prefix = "settlement HTTP "
+        guard case let .malformedResponse(reason) = error, reason.hasPrefix(prefix) else { return nil }
+        let rest = reason.dropFirst(prefix.count)
+        guard let colon = rest.firstIndex(of: ":") else { return nil }
+        return Int(rest[..<colon])
     }
 
     static func map(_ error: RoutexError) -> YAXIFailure {

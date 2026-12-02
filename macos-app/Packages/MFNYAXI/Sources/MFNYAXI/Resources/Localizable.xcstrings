@@ -1,6 +1,39 @@
 {
   "sourceLanguage": "de",
   "strings": {
+    "%@ braucht eine Freigabe für den Abruf. Starte den Abgleich von Hand.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ needs your approval to fetch data. Start the sync yourself."
+          }
+        }
+      }
+    },
+    "Es geht um die Salden deiner Konten.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is for your account balances."
+          }
+        }
+      }
+    },
+    "Es geht um die Umsätze von „%@“.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is for the transactions of “%@”."
+          }
+        }
+      }
+    },
     "%@ braucht eine neue Freigabe.": {
       "extractionState": "manual",
       "localizations": {

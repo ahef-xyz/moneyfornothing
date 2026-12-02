@@ -3961,6 +3961,36 @@
         }
       }
     },
+    "Details sind ausgeblendet. Mit ⌥⌘I einblenden.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Details are hidden. Press ⌥⌘I to show them."
+          }
+        }
+      }
+    },
+    "Diese Bank wurde entfernt. Es wurde nichts gespeichert.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This bank was removed. Nothing was saved."
+          }
+        }
+      }
+    },
+    "Laufender Abgleich wird beendet …": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stopping the current sync …"
+          }
+        }
+      }
+    },
     "Details zur Warnung": {
       "localizations": {
         "en": {
