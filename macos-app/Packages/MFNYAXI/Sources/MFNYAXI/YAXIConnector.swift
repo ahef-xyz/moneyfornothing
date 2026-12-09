@@ -8,15 +8,16 @@ import MFNCore
 ///   day (no call), else from YAXI without user interaction. No consent yet, or YAXI says the consent
 ///   needs the user again: a new consent with the bank login and the bank's questions through the
 ///   presenter, only when the user is at the Mac (`AuthInteraction`).
-/// - `balance(for:)`: one balances call for all accounts per sync.
+/// - `balance(for:)`: one balances call per account (routex-client-swift 0.7.0 takes one account).
 /// - `transactions(for:since:)`: one call per account, from `since` (first import: as far back as the
 ///   bank allows, at most `firstImportDays`).
 /// - Balances and transactions may ask for an approval too (some banks want one for transactions),
 ///   only in a sync the user started (`AuthInteraction.isUserStarted`). The timer and the sync after
 ///   unlocking end with `authRequired`, and contact the bank again only after every call with a due
 ///   approval succeeded in a sync the user started (`dueApprovals`, stored before the bank asks).
-/// - The login goes out at most once for the balances and once per account in a sync (YAXI may need
-///   it for each account's approval), plus once for a new consent, and never after a rejection.
+/// - The login goes out at most once for the balances and once for the transactions of an account
+///   in a sync (YAXI may need it for each approval), plus once for a new consent, and never after a
+///   rejection.
 ///
 /// After every call the newest consent replaces the stored one (M0: YAXI rotates it).
 public actor YAXIConnector: BankConnector {
@@ -44,7 +45,6 @@ public actor YAXIConnector: BankConnector {
 
     private var cachedBackend: (any YAXIBackend)?
     private var session: Data?
-    private var balances: RXBalances?
     /// What the login was sent for in this sync (`Purpose.key`).
     private var loginsUsed: Set<String> = []
 
@@ -55,7 +55,13 @@ public actor YAXIConnector: BankConnector {
         var topic: String?
 
         static let consent = Purpose(key: "consent")
-        static let balances = Purpose(key: "balances", topic: String(localized: "Es geht um die Salden deiner Konten.", bundle: .module))
+        /// Up to 0.7.1 one balances call covered all accounts. A due approval stored under this key
+        /// becomes one per account (`migratingDueApprovals`).
+        static let legacyBalancesKey = "balances"
+        static func balances(_ account: Account) -> Purpose {
+            let name = YAXIConnector.displayText(account.name)
+            return Purpose(key: "balances:\(account.id.rawValue)", topic: String(localized: "Es geht um den Saldo von „\(name)“.", bundle: .module))
+        }
         static func transactions(_ account: Account) -> Purpose {
             let name = YAXIConnector.displayText(account.name)
             return Purpose(key: account.id.rawValue, topic: String(localized: "Es geht um die Umsätze von „\(name)“.", bundle: .module))
@@ -127,22 +133,41 @@ public actor YAXIConnector: BankConnector {
     private func syncAccounts() async throws -> [Account] {
         // Start of a sync. The key is read anew: a key replaced or removed in Settings applies now.
         session = nil
-        balances = nil
         cachedBackend = nil
         cachedState = nil
         loginsUsed = []
-        // Most of this month's free calls are used: only the user starts syncs until next month.
-        if !Self.isUserStarted, usage.pausesAutomaticSyncs {
-            Self.log.notice("YAXI: Kontingent fast verbraucht, automatischer Abgleich pausiert")
-            throw ConnectorError.rateLimited(retryAfter: usage.untilNextMonth)
-        }
         var state = try loadState()
+        let isFresh = state.consent != nil && !state.accounts.isEmpty
+            && state.accountsFetchedAt.map { now().timeIntervalSince($0) < Self.accountsMaxAge } == true
+        // Most of this month's free calls are used: only the user starts syncs until next month.
+        // A sync costs two calls per account, plus one when the account list is due. One that would
+        // reach the pause does not start, so an automatic sync never stops between two accounts.
+        try pauseIfNeeded(calls: 2 * state.accounts.count + (isFresh ? 0 : 1))
+        try migratingDueApprovals(&state)
+        try checkMayContactBank(state)
+        if isFresh { return state.accounts.map(\.account) }
+        let accounts = try await fetchAccounts(&state)
+        // The list is new (first sync, or the bank changed it): the estimate was made without it.
+        try pauseIfNeeded(calls: 2 * accounts.count)
+        return accounts
+    }
+
+    private func pauseIfNeeded(calls: Int) throws {
+        guard !Self.isUserStarted, usage.pausesAutomaticSyncs(needing: calls) else { return }
+        Self.log.notice("YAXI: Kontingent fast verbraucht, automatischer Abgleich pausiert")
+        throw ConnectorError.rateLimited(retryAfter: usage.untilNextMonth)
+    }
+
+    /// Never after a rejected login; with an approval due only in a sync the user started.
+    private func checkMayContactBank(_ state: YAXIConnectionState) throws {
         if state.loginMark == .rejected { throw ConnectorError.authFailed }
         if state.dueApprovals?.isEmpty == false, !Self.isUserStarted { throw ConnectorError.authRequired(Self.approvalNeeded(state)) }
+    }
+
+    /// The account list from YAXI, with a new consent if the stored one needs the user. Leaves the
+    /// state of the running sync (session, login limits) alone.
+    private func fetchAccounts(_ state: inout YAXIConnectionState) async throws -> [Account] {
         if let consent = state.consent {
-            if let fetched = state.accountsFetchedAt, now().timeIntervalSince(fetched) < Self.accountsMaxAge, !state.accounts.isEmpty {
-                return state.accounts.map(\.account)
-            }
             do {
                 let outcome = try await backend().accounts(consent: consent, session: nil, userInSession: Self.isUserStarted)
                 return try store(accounts: outcome, in: &state)
@@ -159,15 +184,12 @@ public actor YAXIConnector: BankConnector {
     private func loadBalance(for account: Account) async throws -> Balance {
         let known = try await knownLoading(account)
         var state = try loadState()
-        if balances == nil {
-            let references = state.accounts.compactMap(YAXIMapper.accountReference)
-            balances = try await call(&state, purpose: .balances) { backend, consent, session, inSession in
-                try await backend.balances(consent: consent, accounts: references, session: session, userInSession: inSession)
-            } interactive: { backend, access, session in
-                try await backend.balances(access: access, accounts: references, session: session)
-            }
+        guard let reference = YAXIMapper.accountReference(known) else { throw ConnectorError.unsupportedAccount }
+        let balances = try await call(&state, purpose: .balances(known.account)) { backend, consent, session, inSession in
+            try await backend.balances(consent: consent, account: reference, session: session, userInSession: inSession)
+        } interactive: { backend, access, session in
+            try await backend.balances(access: access, account: reference, session: session)
         }
-        guard let balances else { throw ConnectorError.formatChanged(detail: "YAXI Saldo fehlt") }
         return try YAXIMapper.balance(balances, for: known, asOf: now())
     }
 
@@ -355,6 +377,21 @@ public actor YAXIConnector: BankConnector {
         }
     }
 
+    /// A due approval for the balances of all accounts (up to 0.7.1) is due for each account's balances.
+    /// Without a stored account list it stays as it is (it still holds back automatic syncs) until
+    /// `store(accounts:)` expands it.
+    private func migratingDueApprovals(_ state: inout YAXIConnectionState) throws {
+        guard let due = state.dueApprovals, due.contains(Purpose.legacyBalancesKey), !state.accounts.isEmpty else { return }
+        state.dueApprovals = Self.expandingLegacy(due, accounts: state.accounts)
+        try save(state)
+    }
+
+    private static func expandingLegacy(_ due: Set<String>, accounts: [YAXIConnectionState.KnownAccount]) -> Set<String> {
+        var due = due
+        guard due.remove(Purpose.legacyBalancesKey) != nil else { return due }
+        return due.union(accounts.map { Purpose.balances($0.account).key })
+    }
+
     private static func approvalNeeded(_ state: YAXIConnectionState) -> AuthChallenge {
         .pushConfirm(message: state.consent == nil
             ? String(localized: "\(state.bankName) braucht eine neue Freigabe.", bundle: .module)
@@ -367,8 +404,9 @@ public actor YAXIConnector: BankConnector {
         let known = outcome.payload.compactMap { YAXIMapper.account($0, connection: connectionID) }
         state.accounts = known
         // An account the bank no longer lists has no call that could clear its approval.
-        let current = Set(known.map(\.account.id.rawValue)).union([Purpose.consent.key, Purpose.balances.key])
-        let due = state.dueApprovals?.intersection(current) ?? []
+        let current = Set(known.flatMap { [Purpose.transactions($0.account).key, Purpose.balances($0.account).key] })
+            .union([Purpose.consent.key])
+        let due = state.dueApprovals.map { Self.expandingLegacy($0, accounts: known) }?.intersection(current) ?? []
         state.dueApprovals = due.isEmpty ? nil : due
         state.accountsFetchedAt = now()
         try save(state)
@@ -555,8 +593,11 @@ public actor YAXIConnector: BankConnector {
     /// Like `known`, but loads the account list first when this connector has not seen it yet.
     private func knownLoading(_ account: Account) async throws -> YAXIConnectionState.KnownAccount {
         guard account.connectionID == connectionID else { throw ConnectorError.unsupportedAccount }
-        if let known = try? known(account, in: try loadState()) { return known }
-        _ = try await syncAccounts()
+        var state = try loadState()
+        if let known = try? known(account, in: state) { return known }
+        // Not a new sync: no reset of its login limits, no second look at the call budget.
+        try checkMayContactBank(state)
+        _ = try await fetchAccounts(&state)
         return try known(account, in: try loadState())
     }
 

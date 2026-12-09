@@ -218,7 +218,7 @@ final class AppModel {
     /// Bank favicons, loaded from the banks' own websites (see `BankIconStore`).
     private(set) var bankIcons: [ConnectorID: NSImage] = [:]
     /// v12: logos of banks over YAXI (`YAXILogos`), by YAXI's logo ID, and the logo ID per connection.
-    private(set) var yaxiLogos: [String: NSImage] = [:]
+    private(set) var yaxiLogos: [String: YAXIBadgeLogo] = [:]
     private(set) var yaxiLogoIDs: [ConnectionID: String] = [:]
     @ObservationIgnored private var yaxiLogoRequests: Set<String> = []
     /// Connections whose logo ID was looked up (keychain) this launch.
@@ -1323,10 +1323,15 @@ final class AppModel {
     /// hits stay in memory.
     func loadYAXILogo(_ logoID: String?, keep: Bool = false) {
         guard let logoID, UserDefaults.standard.bool(forKey: Preferences.loadBankIcons), let yaxiLogoStore,
-              yaxiLogos[logoID] == nil, yaxiLogoRequests.insert(logoID).inserted else { return }
+              yaxiLogos[logoID].map({ $0.kind == .colour }) ?? true, yaxiLogoRequests.insert(logoID).inserted else { return }
         Task { [weak self] in
-            guard let data = await yaxiLogoStore.logo(for: logoID, keep: keep), let image = NSImage(data: data) else { return }
-            self?.yaxiLogos[logoID] = image
+            guard let logo = await yaxiLogoStore.logo(for: logoID, keep: keep), let image = NSImage(data: logo.png) else { return }
+            self?.yaxiLogos[logoID] = YAXIBadgeLogo(image: image, kind: logo.kind, colour: logo.colour)
+            // YAXI's list was not available (offline at launch): a later request may still get the
+            // shape and the bank's colour.
+            guard logo.kind == .colour else { return }
+            try? await Task.sleep(for: .seconds(YAXILogos.manifestRetry))
+            self?.yaxiLogoRequests.remove(logoID)
         }
     }
 

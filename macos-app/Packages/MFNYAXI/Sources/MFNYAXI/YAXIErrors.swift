@@ -51,7 +51,7 @@ enum YAXIErrors {
         }
     }
 
-    /// HTTP status of a refused key settlement. routex-client-swift 0.6.2 (pinned) only has it as
+    /// HTTP status of a refused key settlement. routex-client-swift (pinned, 0.7.0) only has it as
     /// text: "settlement HTTP <status>: <body>". The body is never read or logged.
     private static func settlementStatus(_ error: KeySettlementError) -> Int? {
         let prefix = "settlement HTTP "

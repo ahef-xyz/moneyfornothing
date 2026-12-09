@@ -180,7 +180,7 @@ IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## YAXI routex-client-swift 0.6.2, Swift Crypto 4.5.2, Swift ASN.1 1.7.5
+## YAXI routex-client-swift 0.7.0, Swift Crypto 4.5.2, Swift ASN.1 1.7.5
 
 - Sources: https://github.com/yaxitech/routex-client-swift (YAXI), https://github.com/apple/swift-crypto and https://github.com/apple/swift-asn1 (Apple Inc. and the SwiftCrypto / SwiftASN1 project authors)
 - License: Apache License 2.0 (all three; text below). Used only for connections the user sets up over YAXI.

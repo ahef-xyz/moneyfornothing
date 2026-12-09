@@ -103,9 +103,10 @@ public struct YAXIDirectory: Sendable {
         do {
             let tickets = try YAXITickets(key: key)
             let client = RoutexClient(baseURL: key.environment.baseURL)
-            YAXIUsage.shared.record()
             let found = try await client.search(ticket: try tickets.accounts(), filters: [.term(String(trimmed.prefix(80)))],
                                                 ibanDetection: false, limit: limit)
+            // Counted once it answered, like a service call with a result (whether YAXI bills a search is open).
+            YAXIUsage.shared.record()
             // German banks first (MFN's users mostly bank in Germany), the service's order otherwise.
             let banks = found.map(YAXIBank.init)
             return banks.filter { $0.isGerman } + banks.filter { !$0.isGerman }

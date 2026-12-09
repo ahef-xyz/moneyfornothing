@@ -2641,6 +2641,16 @@
         }
       }
     },
+    "Bei manchen Banken nennt die Freigabe DaoPay als Anbieter. Laut YAXI sind das digitale Zertifikate eines Partners, die YAXI für die Verbindung zu einigen Banken nutzt; DaoPay ist am Abruf nicht beteiligt und erhält keine Daten.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "With some banks the approval names DaoPay as the provider. According to YAXI, these are digital certificates of a partner that YAXI uses to connect to some banks; DaoPay takes no part in the fetch and receives no data."
+          }
+        }
+      }
+    },
     "Beide Eingaben stimmen überein": {
       "localizations": {
         "en": {
@@ -3781,12 +3791,12 @@
         }
       }
     },
-    "Der Schlüssel liegt nur im Schlüsselbund dieses Macs und ist nie Teil einer Sicherung. MFN stellt damit nur Abrufe von Konten, Salden und Umsätzen aus; die Prüfung kostet einen Aufruf. MFN zählt die Aufrufe auf diesem Mac und gleicht Banken über YAXI automatisch höchstens alle 4 Stunden ab.": {
+    "Der Schlüssel liegt nur im Schlüsselbund dieses Macs und ist nie Teil einer Sicherung. MFN stellt damit nur Abrufe von Konten, Salden und Umsätzen aus; die Prüfung kostet einen Aufruf. MFN zählt die Aufrufe auf diesem Mac und gleicht Banken über YAXI automatisch höchstens alle 6 Stunden ab, ab vier Konten über YAXI seltener (2 Stunden je Konto, höchstens einmal am Tag), damit das freie Kontingent reicht.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The key is stored only in this Mac’s keychain and is never part of a backup. MFN uses it only to request accounts, balances and transactions; the check costs one call. MFN counts the calls on this Mac and syncs banks over YAXI automatically at most every 4 hours."
+            "value": "The key is stored only in this Mac’s keychain and is never part of a backup. MFN uses it only to request accounts, balances and transactions; the check costs one call. MFN counts the calls on this Mac and syncs banks over YAXI automatically at most every 6 hours, and less often from four accounts over YAXI on (2 hours per account, at most once a day), so the free quota lasts."
           }
         }
       }
@@ -7231,12 +7241,12 @@
         }
       }
     },
-    "Kontingent aufgebraucht. Was YAXI mit weiteren Aufrufen macht, zeigt dein YAXI Hub.": {
+    "Kontingent aufgebraucht. Laut YAXI entstehen dadurch derzeit keine automatischen Kosten.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Quota used up. Your YAXI Hub shows what YAXI does with further calls."
+            "value": "Quota used up. According to YAXI, this currently leads to no automatic charges."
           }
         }
       }

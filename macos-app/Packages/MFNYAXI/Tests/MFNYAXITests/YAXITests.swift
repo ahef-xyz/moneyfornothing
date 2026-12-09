@@ -73,7 +73,7 @@ private func subject() -> ConformanceSubject {
         #expect(harness.states.current?.consent == TestValues.consentB)
     }
 
-    @Test func oneBalancesCallPerSync() async throws {
+    @Test func oneBalancesCallPerAccount() async throws {
         let harness = Harness()
         let accounts = try await harness.connector.accounts()
         for account in accounts {
@@ -81,7 +81,7 @@ private func subject() -> ConformanceSubject {
             #expect(balance.bookedCents == 123_456)
             #expect(balance.availableCents == 120_000)
         }
-        #expect(harness.backend.calls.filter { $0 == "balances" }.count == 1)
+        #expect(harness.backend.calls.filter { $0 == "balances" }.count == accounts.count)
     }
 
     @Test func accountListIsReusedForADay() async throws {
@@ -168,6 +168,32 @@ private func subject() -> ConformanceSubject {
         #expect(backend.accesses == ["consent"])
         #expect(backend.calls.filter { $0 == "confirm" }.count == 3)
         #expect(harness.presenter?.challenges.count == 1)
+        // The approval says which account's balance it is for.
+        guard case let .decoupled(message, _) = harness.presenter?.challenges.first else {
+            Issue.record("no approval shown")
+            return
+        }
+        #expect(message.contains(accounts[0].name))
+        #expect(harness.states.current?.dueApprovals == nil)
+    }
+
+    /// Balances and transactions of one account share the login: it goes out once per account.
+    /// A bank that wants the login for both calls of an account: a login shared between them
+    /// would leave the transactions waiting for an approval in every sync.
+    @Test func balancesAndTransactionsEachGetTheirOwnLogin() async throws {
+        let backend = FakeBackend(fault: .consentExpiredOnTransactions)
+        backend.interruptsBalances = true
+        backend.loginReturnsConsent = false
+        let harness = Harness(backend: backend)
+        let accounts = try await harness.connector.accounts()
+        _ = try await harness.connector.balance(for: accounts[0])
+        #expect(backend.accesses == ["consent", "login"])
+        #expect(try await harness.connector.transactions(for: accounts[0], since: nil).count == 4)
+        #expect(backend.accesses == ["consent", "login", "consent", "login"])
+        #expect(harness.states.current?.dueApprovals == nil)
+        // Never a second login for the same call.
+        await #expect { _ = try await harness.connector.balance(for: accounts[0]) } throws: { Self.isAuthRequired($0) }
+        #expect(backend.accesses.filter { $0 == "login" }.count == 2)
     }
 
     @Test func interruptedFetchRunsOnceMoreWithTheLogin() async throws {
@@ -294,6 +320,54 @@ private func subject() -> ConformanceSubject {
         #expect(backend.receivedLogin == nil)
     }
 
+    /// Up to 0.7.1 a due balances approval covered all accounts; it is now due for each account.
+    @Test func dueBalancesApprovalFromBeforeIsDueForEachAccount() async throws {
+        let harness = Harness()
+        let accounts = try await harness.connector.accounts()
+        var state = try #require(harness.states.current)
+        state.dueApprovals = ["balances"]
+        try harness.states.set(state, for: TestValues.connection)
+        let calls = harness.backend.calls.count
+        await AuthInteraction.$isUserStarted.withValue(false) {
+            await #expect { _ = try await harness.connector.accounts() } throws: { Self.isAuthRequired($0) }
+        }
+        #expect(harness.backend.calls.count == calls)
+        #expect(harness.states.current?.dueApprovals == Set(accounts.map { "balances:\($0.id.rawValue)" }))
+
+        // Each account's balances clear their own approval.
+        _ = try await harness.connector.accounts()
+        _ = try await harness.connector.balance(for: accounts[0])
+        #expect(harness.states.current?.dueApprovals == ["balances:\(accounts[1].id.rawValue)"])
+        _ = try await harness.connector.balance(for: accounts[1])
+        #expect(harness.states.current?.dueApprovals == nil)
+    }
+
+    /// The old key with an account list that is fetched again: expanded, then kept for the listed accounts.
+    @Test func dueBalancesApprovalFromBeforeSurvivesANewAccountList() async throws {
+        let harness = Harness()
+        let accounts = try await harness.connector.accounts()
+        var state = try #require(harness.states.current)
+        state.dueApprovals = ["balances"]
+        state.accountsFetchedAt = .distantPast
+        try harness.states.set(state, for: TestValues.connection)
+        _ = try await harness.connector.accounts()
+        #expect(harness.backend.calls.filter { $0 == "accounts" }.count == 2)
+        #expect(harness.states.current?.dueApprovals == Set(accounts.map { "balances:\($0.id.rawValue)" }))
+    }
+
+    /// Without a stored account list the old key stays and keeps holding back automatic syncs.
+    @Test func dueBalancesApprovalFromBeforeWithoutAccountsStays() async throws {
+        let harness = Harness()
+        var state = try #require(harness.states.current)
+        state.dueApprovals = ["balances"]
+        try harness.states.set(state, for: TestValues.connection)
+        await AuthInteraction.$isUserStarted.withValue(false) {
+            await #expect { _ = try await harness.connector.accounts() } throws: { Self.isAuthRequired($0) }
+        }
+        #expect(harness.backend.calls.isEmpty)
+        #expect(harness.states.current?.dueApprovals == ["balances"])
+    }
+
     @Test func olderSyncCannotSaveAfterTheCredentialsChanged() async throws {
         let backend = FakeBackend()
         backend.transactionPolls = 1
@@ -417,7 +491,7 @@ private func subject() -> ConformanceSubject {
         return counter
     }
 
-    private final class Counter: @unchecked Sendable {
+    final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0
         var count: Int { lock.withLock { value } }
@@ -540,6 +614,44 @@ private func subject() -> ConformanceSubject {
         #expect(harness.backend.calls == ["accounts"])
     }
 
+    /// A sync costs two calls per account: an automatic one that would reach the pause does not start.
+    @Test func automaticSyncThatWouldReachThePauseDoesNotStart() async throws {
+        let harness = Harness(usedCalls: 896)
+        let accounts = try await harness.connector.accounts() // two accounts: four calls a sync
+        await #expect(throws: ConnectorError.self) {
+            try await AuthInteraction.$isUserStarted.withValue(false) { _ = try await harness.connector.accounts() }
+        }
+        // The user's own sync goes on.
+        _ = try await harness.connector.balance(for: accounts[0])
+        #expect(harness.backend.calls.filter { $0 == "balances" }.count == 1)
+    }
+
+    /// A first automatic sync knows its accounts only after the list arrived; the list costs a call too.
+    @Test func automaticSyncCountsTheAccountList() async throws {
+        let harness = Harness(usedCalls: 899)
+        await #expect(throws: ConnectorError.self) {
+            try await AuthInteraction.$isUserStarted.withValue(false) { _ = try await harness.connector.accounts() }
+        }
+        #expect(harness.backend.calls.isEmpty)
+        let first = Harness(usedCalls: 897)
+        await #expect(throws: ConnectorError.self) {
+            try await AuthInteraction.$isUserStarted.withValue(false) { _ = try await first.connector.accounts() }
+        }
+        #expect(first.backend.calls == ["accounts"])
+    }
+
+    /// The bank must not end up half updated: a started automatic sync finishes its accounts.
+    @Test func startedAutomaticSyncIsNotStoppedBetweenAccounts() async throws {
+        let harness = Harness(usedCalls: 895)
+        let accounts = try await harness.connector.accounts()
+        try await AuthInteraction.$isUserStarted.withValue(false) {
+            _ = try await harness.connector.accounts()
+            harness.usage.record(10)
+            for account in accounts { _ = try await harness.connector.balance(for: account) }
+        }
+        #expect(harness.backend.calls.filter { $0 == "balances" }.count == 2)
+    }
+
     @Test func usageCountsPerMonth() {
         final class Box: @unchecked Sendable { var date = Date(timeIntervalSince1970: 1_795_000_000) } // 2026-11
         let box = Box()
@@ -547,6 +659,7 @@ private func subject() -> ConformanceSubject {
         usage.record(3)
         #expect(usage.thisMonth == 3)
         #expect(!usage.pausesAutomaticSyncs)
+        #expect(usage.pausesAutomaticSyncs(needing: 897))
         usage.record(897)
         #expect(usage.pausesAutomaticSyncs)
         #expect(usage.untilNextMonth > 0)
@@ -646,6 +759,21 @@ private func subject() -> ConformanceSubject {
         #expect(mapped.bookingDate == BankDay(iso: "2026-11-20"))
     }
 
+    /// One account per balances call: a single entry is that account, even under another identifier.
+    @Test func singleBalanceEntryUnderAnotherIdentifier() throws {
+        let known = try #require(YAXIMapper.account(FakeBackend.accounts[0], connection: TestValues.connection))
+        let other = AccountReference(id: .number("987654"))
+        let amounts = [RoutexModels.Balance(amount: Decimal(string: "12.34") ?? 0, currency: "EUR", balanceType: .booked)]
+        let single = RXBalances(balances: [AccountBalances(account: other, balances: amounts)])
+        #expect(try YAXIMapper.balance(single, for: known, asOf: Date()).bookedCents == 1_234)
+        let two = RXBalances(balances: [AccountBalances(account: other, balances: amounts),
+                                        AccountBalances(account: AccountReference(id: .number("1")), balances: amounts)])
+        #expect(throws: ConnectorError.self) { try YAXIMapper.balance(two, for: known, asOf: Date()) }
+        // Not another currency's account.
+        let dollars = RXBalances(balances: [AccountBalances(account: AccountReference(id: .number("987654"), currency: "USD"), balances: amounts)])
+        #expect(throws: ConnectorError.self) { try YAXIMapper.balance(dollars, for: known, asOf: Date()) }
+    }
+
     @Test func balanceWithOnlyAvailableAmounts() throws {
         // C24 over YAXI: two `Available` readings, no `Booked`.
         let known = try #require(YAXIMapper.account(FakeBackend.accounts[0], connection: TestValues.connection))
@@ -690,12 +818,47 @@ private func subject() -> ConformanceSubject {
     }
 
     @Test func logoURLsStayOnTheLogoService() {
-        #expect(YAXILogos.url(for: "revolut")?.absoluteString == "https://logos.yaxi.tech/banks/revolut-64.png")
+        #expect(YAXILogos.url(for: "revolut")?.absoluteString == "https://logos.yaxi.tech/banks/revolut-128.png")
+        #expect(YAXILogos.url(for: "ing", variant: .mask)?.absoluteString == "https://logos.yaxi.tech/banks/ing-mask-128.png")
+        #expect(YAXILogos.manifestURL?.host() == YAXILogos.host)
         for bad in ["", "../x", "a/b", "_default", ".hidden", "a b", "ü", String(repeating: "a", count: 81), "x?y=1"] {
             #expect(YAXILogos.url(for: bad) == nil, "\(bad)")
         }
         #expect(YAXILogos.isPNG(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0])))
         #expect(!YAXILogos.isPNG(Data("<svg>".utf8)))
+    }
+
+    /// YAXI's logos are maskable: the list says which file to fill and the bank's colour.
+    @Test func logoListGivesMaskAndColour() throws {
+        let json = """
+        {"$schema": "manifest.schema.json",
+         "ing": {"files": {"png-128": "ing-128.png", "png-mask-128": "../evil.png"}, "primaryColor": "#ff6200"},
+         "dkb": {"files": {"png-128": "dkb-128.png"}, "primaryColor": "#148dea"},
+         "commerz": {"files": {"png-128": "commerz-128.png"}, "primaryColor": "#ffd701"},
+         "1822direkt": {"files": {"png-128": "a.png", "png-mask-128": "b.png"}, "primaryColor": "#003854"},
+         "nocolour": {"files": {"png-128": "x.png"}, "primaryColor": "orange"},
+         "nofile": {"files": {"svg": "x.svg"}, "primaryColor": "#000000"},
+         "../x": {"files": {"png-128": "x.png"}, "primaryColor": "#000000"}}
+        """
+        let entries = YAXILogos.entries(fromManifest: Data(json.utf8))
+        #expect(Set(entries.keys) == ["ing", "dkb", "commerz", "1822direkt"])
+        #expect(entries["ing"]?.hasMask == true)
+        #expect(entries["dkb"]?.hasMask == false)
+        let orange = try #require(entries["ing"]?.colour)
+        #expect(orange.red == 1 && abs(orange.green - 98.0 / 255) < 0.001 && orange.blue == 0)
+        // White on the bank's colour, black only on a really light one.
+        #expect(entries["commerz"]?.colour.isLight == true)
+        #expect(!orange.isLight)
+        #expect(entries["dkb"]?.colour.isLight == false)
+        #expect(YAXILogo.Colour(hex: "#e2001a")?.isLight == false) // Sparkasse red
+        #expect(entries["1822direkt"]?.colour.isLight == false)
+        #expect(YAXILogo.Colour(hex: "#000000")?.isLight == false)
+        #expect(YAXILogos.entries(fromManifest: Data("[]".utf8)).isEmpty)
+        // File names never come from the list.
+        let directory = URL(fileURLWithPath: "/tmp/cache")
+        #expect(YAXILogos.file(for: "ing", variant: .mask, in: directory).lastPathComponent == "yaxi-ing@mask-128.png")
+        // An ID that ends like a mask file is still its own file.
+        #expect(YAXILogos.file(for: "ing-mask", variant: .regular, in: directory).lastPathComponent == "yaxi-ing-mask@128.png")
     }
 
     @Test func bankTextIsCleaned() {
@@ -814,5 +977,57 @@ private func subject() -> ConformanceSubject {
                 #expect(!text.contains(word), "\(file.lastPathComponent) names \(word)")
             }
         }
+    }
+}
+
+/// What counts as a YAXI call (YAXI, 2026-12): a returned result, never a `confirm` or `respond` step.
+@Suite struct YAXIUsageCountingTests {
+    private func backend() throws -> (RoutexBackend, YAXIUsage, AccountsTicket) {
+        let usage = YAXIUsage(defaults: UserDefaults(suiteName: "yaxi-count-\(UUID().uuidString)") ?? .standard)
+        let key = try YAXIAPIKey(keyID: "api-key-00000000-test", base64Secret: YAXISecurityTests.secret.base64EncodedString(), environment: .integration)
+        return (try RoutexBackend(key: key, usage: usage), usage, try YAXITickets(key: key).accounts())
+    }
+
+    private static let poll = Dialog(input: .confirmation(context: ConfirmationContext(Data([1])), pollingDelay: 1))
+
+    @Test func approvalStepsDoNotCountTheResultCountsOnce() async throws {
+        let (backend, usage, ticket) = try backend()
+        let polls = YAXIConnectorTests.Counter()
+        let result = Response<AccountsResult>.result(.init(authenticated: Authenticated(jwt: YAXISecurityTests.jwt(ticket: ticket.id))))
+        let first = try await backend.step(
+            Response<AccountsResult>.dialog(Self.poll), ticket: ticket,
+            confirm: { _ in polls.next() < 3 ? .dialog(Self.poll) : result },
+            respond: { _, _ in result },
+            payload: { $0.data })
+        #expect(usage.thisMonth == 0)
+        var step = first
+        while case let .dialog(_, next) = step { step = try await next(.confirmed) }
+        guard case let .done(outcome) = step else { Issue.record("not done"); return }
+        #expect(outcome.payload.isEmpty)
+        #expect(usage.thisMonth == 1)
+    }
+
+    @Test func callWithoutTheUserCountsItsResult() async throws {
+        let (backend, usage, _) = try backend()
+        #expect(try await backend.counted { 1 } == 1)
+        #expect(usage.thisMonth == 1)
+        // No result: an error of YAXI or of the connection.
+        await #expect(throws: RoutexError.self) { _ = try await backend.counted { throw RoutexError.interruptError } }
+        await #expect(throws: URLError.self) { _ = try await backend.counted { throw URLError(.timedOut) } }
+        #expect(usage.thisMonth == 1)
+        // YAXI answered, the client could not read it.
+        await #expect(throws: DecodingError.self) {
+            _ = try await backend.counted { try JSONDecoder().decode(Int.self, from: Data("x".utf8)) }
+        }
+        #expect(usage.thisMonth == 2)
+    }
+
+    @Test func aRejectedResultStillCounts() async throws {
+        let (backend, usage, ticket) = try backend()
+        let forged = Response<AccountsResult>.result(.init(authenticated: Authenticated(jwt: YAXISecurityTests.jwt(ticket: ticket.id, secret: Data(repeating: 7, count: 64)))))
+        await #expect(throws: (any Error).self) {
+            _ = try await backend.step(forged, ticket: ticket, confirm: { _ in forged }, respond: { _, _ in forged }, payload: { $0.data })
+        }
+        #expect(usage.thisMonth == 1)
     }
 }

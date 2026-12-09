@@ -16,7 +16,7 @@ instead of only reading it.
 ## Banks over YAXI (from 0.7.0)
 
 Opt-in per bank. MFN talks to YAXI (`api.yaxi.tech`, `integration.yaxi.tech` for test keys) through YAXI's
-client `routex-client-swift` (pinned 0.6.2). The client verifies the AMD SEV-SNP attestation of YAXI's
+client `routex-client-swift` (pinned 0.7.0). The client verifies the AMD SEV-SNP attestation of YAXI's
 enclave and seals every request and response with a key settled with that enclave, so YAXI's staff and its
 data centre cannot read credentials, consent or results. The user's own YAXI API key lives only in the
 Keychain (never in a backup); MFN issues the short-lived tickets on the Mac and runs no server. Tickets
@@ -24,7 +24,7 @@ exist only for the accounts, balances and transactions services; a test fails if
 payment collection appears. Results of the consent flow are HS256 JWTs and are checked with the key and
 the ticket ID. The bank login stays in the Keychain like other bank logins and is only sent when the bank
 wants a new consent; the consent itself (`ConnectionData`) is in the Keychain too. Bank logos come from
-`logos.yaxi.tech` (no cookies, that host only, PNG, size cap; off with "Load Bank Icons from Websites" / "Bank-Symbole von den Websites laden").
+`logos.yaxi.tech` (no cookies, that host only, PNG images and the list of logos with their colours, size cap; off with "Load Bank Icons from Websites" / "Bank-Symbole von den Websites laden").
 
 YAXI records web logs with masked IP addresses, records of service calls (kept up to seven years for fraud
 investigation) and traces (90 days), see https://docs.yaxi.tech/diagnostics.html. MFN never sends YAXI a

@@ -38,7 +38,7 @@ struct YAXIKeySettings: View {
                         .foregroundStyle(access.callsThisMonth >= YAXIUsage.freeCalls ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                 }
                 if access.callsThisMonth >= YAXIUsage.freeCalls {
-                    Label("Kontingent aufgebraucht. Was YAXI mit weiteren Aufrufen macht, zeigt dein YAXI Hub.", systemImage: "exclamationmark.triangle")
+                    Label("Kontingent aufgebraucht. Laut YAXI entstehen dadurch derzeit keine automatischen Kosten.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -85,7 +85,8 @@ struct YAXIKeySettings: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Mit einem eigenen Zugang bei YAXI erreicht MFN über tausend weitere Banken („Andere Bank über YAXI …“ im Assistenten). YAXI meldet sich in einer geprüften, verschlüsselten Umgebung bei der Bank an und kann deine Daten dabei nicht lesen. Diese Verbindungen laufen über YAXI statt direkt von deinem Mac zur Bank.")
                 Text("Die Anbindung über YAXI ist neu und noch im Beta-Stadium.")
-                Text("Der Schlüssel liegt nur im Schlüsselbund dieses Macs und ist nie Teil einer Sicherung. MFN stellt damit nur Abrufe von Konten, Salden und Umsätzen aus; die Prüfung kostet einen Aufruf. MFN zählt die Aufrufe auf diesem Mac und gleicht Banken über YAXI automatisch höchstens alle 4 Stunden ab.")
+                Text("Bei manchen Banken nennt die Freigabe DaoPay als Anbieter. Laut YAXI sind das digitale Zertifikate eines Partners, die YAXI für die Verbindung zu einigen Banken nutzt; DaoPay ist am Abruf nicht beteiligt und erhält keine Daten.")
+                Text("Der Schlüssel liegt nur im Schlüsselbund dieses Macs und ist nie Teil einer Sicherung. MFN stellt damit nur Abrufe von Konten, Salden und Umsätzen aus; die Prüfung kostet einen Aufruf. MFN zählt die Aufrufe auf diesem Mac und gleicht Banken über YAXI automatisch höchstens alle 6 Stunden ab, ab vier Konten über YAXI seltener (2 Stunden je Konto, höchstens einmal am Tag), damit das freie Kontingent reicht.")
                 Link("Zugang im YAXI Hub anlegen", destination: Self.hubURL)
             }
         }

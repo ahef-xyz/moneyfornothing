@@ -13,7 +13,7 @@ let package = Package(
     dependencies: [
         .package(path: "../MFNCore"),
         .package(path: "../MFNConformance"),
-        .package(url: "https://github.com/yaxitech/routex-client-swift", exact: "0.6.2"),
+        .package(url: "https://github.com/yaxitech/routex-client-swift", exact: "0.7.0"),
     ],
     targets: [
         .target(

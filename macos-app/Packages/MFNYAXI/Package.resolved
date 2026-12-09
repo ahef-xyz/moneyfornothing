@@ -1,13 +1,13 @@
 {
-  "originHash" : "4e49efb9183d60822f44173c0a8c9959ce8448963ae0f6832c9c620f9af62c9c",
+  "originHash" : "69e128899737a1838454f4674efb6e67d237924a6e7b43d8e0cc536d016a0c87",
   "pins" : [
     {
       "identity" : "routex-client-swift",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/yaxitech/routex-client-swift",
       "state" : {
-        "revision" : "53ba7f77c492361697effc6240dd456ccf61c034",
-        "version" : "0.6.2"
+        "revision" : "15e10a9f3fea9abfd325cb4114cff4bc0f30ca9b",
+        "version" : "0.7.0"
       }
     },
     {

@@ -164,7 +164,11 @@ struct BankSetupView: View {
                 List(setup.yaxiResults, selection: $setup.yaxiSelection) { bank in
                     BankBadgeRow(name: bank.name, logoID: bank.logoID, country: bank.countryNames)
                         .tag(bank.id)
-                        .onAppear { model.loadYAXILogo(bank.logoID) }
+                        // Rows that only scroll past do not start a download.
+                        .task(id: bank.logoID) {
+                            try? await Task.sleep(for: .milliseconds(150))
+                            if !Task.isCancelled { model.loadYAXILogo(bank.logoID) }
+                        }
                 }
                 .listStyle(.bordered(alternatesRowBackgrounds: false))
                 .contextMenu(forSelectionType: YAXIBank.ID.self) { _ in } primaryAction: { _ in setup.chooseYAXIBank() }

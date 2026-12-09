@@ -162,11 +162,13 @@ private struct StubConnector: BankConnector {
     var calls: CallCounter
     var transactionsResult: [Transaction] = []
     var transactionsDelay: Duration = .milliseconds(20)
+    var accountCount = 1
 
     func accounts() async throws -> [Account] {
         await calls.increment()
         if let error { throw error }
-        return [Account(id: "card", connectionID: "c1", type: .giro, name: "Giro")]
+        let first = Account(id: "card", connectionID: "c1", type: .giro, name: "Giro")
+        return [first] + (1..<max(1, accountCount)).map { Account(id: AccountID("giro\($0)"), connectionID: "c1", type: .giro, name: "Giro \($0)") }
     }
 
     func balance(for account: Account) async throws -> Balance {
@@ -284,7 +286,7 @@ private final class Clock: @unchecked Sendable {
     }
 
     /// v12: every sync over YAXI costs calls of the user's contingent.
-    @Test func automaticSyncOverYAXIWaitsFourHours() async throws {
+    @Test func automaticSyncOverYAXIWaitsSixHours() async throws {
         let store = InMemoryLedgerStore()
         let counter = CallCounter()
         let clock = Clock()
@@ -293,14 +295,41 @@ private final class Clock: @unchecked Sendable {
         try await engine.register(bank, connector: StubConnector(id: .yaxi, calls: counter))
 
         await engine.sync("c1", trigger: .automatic)
-        clock.now += 3 * 3600
+        clock.now += 5 * 3600
         await engine.sync("c1", trigger: .automatic)
         #expect(await counter.count == 1)
         await engine.sync("c1", trigger: .manual)
         #expect(await counter.count == 2, "the user may always sync")
-        clock.now += 4 * 3600 + 1
+        clock.now += 6 * 3600 + 1
         await engine.sync("c1", trigger: .automatic)
         #expect(await counter.count == 3)
+    }
+
+    /// Two calls per account and sync: more than three accounts wait longer, so a month costs the same.
+    @Test func yaxiIntervalGrowsWithTheAccounts() {
+        #expect(SyncEngine.minimumAutomaticInterval(for: .yaxi) == 6 * 3600)
+        #expect(SyncEngine.minimumAutomaticInterval(for: .yaxi, accounts: 3) == 6 * 3600)
+        #expect(SyncEngine.minimumAutomaticInterval(for: .yaxi, accounts: 4) == 8 * 3600)
+        #expect(SyncEngine.minimumAutomaticInterval(for: .yaxi, accounts: 40) == 24 * 3600)
+        #expect(SyncEngine.minimumAutomaticInterval(for: .dkb, accounts: 40) == 15 * 60)
+    }
+
+    @Test func automaticSyncOverYAXIWaitsLongerWithFourAccounts() async throws {
+        let store = InMemoryLedgerStore()
+        let counter = CallCounter()
+        let clock = Clock()
+        let engine = SyncEngine(store: store, now: { clock.now })
+        let bank = Connection(id: "c1", connectorID: .yaxi, displayName: "Bank über YAXI")
+        try await engine.register(bank, connector: StubConnector(id: .yaxi, calls: counter, transactionsDelay: .zero, accountCount: 4))
+
+        await engine.sync("c1", trigger: .automatic)
+        #expect(await store.snapshot().accounts(of: "c1").count == 4)
+        clock.now += 7 * 3600
+        await engine.sync("c1", trigger: .automatic)
+        #expect(await counter.count == 1)
+        clock.now += 3600 + 1
+        await engine.sync("c1", trigger: .automatic)
+        #expect(await counter.count == 2)
     }
 
     /// v12: a YAXI connection stores the bank login although its fields come per bank.

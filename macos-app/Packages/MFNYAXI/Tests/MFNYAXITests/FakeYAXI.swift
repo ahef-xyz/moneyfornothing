@@ -92,6 +92,8 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
     var transactionPolls: Int?
     /// The same for balances.
     var balancePolls: Int?
+    /// Balances with the consent answer `interruptError` (the bank wants the login).
+    var interruptsBalances = false
     /// Runs before the last answer of an approval (tests wait for the sheet here).
     var beforeApproved: (@Sendable () async -> Void)?
     /// Without new connection data in the login's result.
@@ -163,21 +165,19 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
         return YAXIOutcome(payload: Self.accounts, consent: nextConsent, session: Data("s1".utf8))
     }
 
-    func balances(consent: Data, accounts: [AccountReference], session: Data?, userInSession: Bool) async throws -> YAXIOutcome<RXBalances> {
+    func balances(consent: Data, account: AccountReference, session: Data?, userInSession: Bool) async throws -> YAXIOutcome<RXBalances> {
         record("balances", userInSession)
         lock.withLock { accesses.append("refresh") }
-        return try balancesOutcome(accounts)
+        return try balancesOutcome(account)
     }
 
-    private func balancesOutcome(_ accounts: [AccountReference]) throws -> YAXIOutcome<RXBalances> {
+    private func balancesOutcome(_ account: AccountReference) throws -> YAXIOutcome<RXBalances> {
         try commonFaults()
-        let entries = accounts.map { reference in
-            AccountBalances(account: reference, balances: [
-                RoutexModels.Balance(amount: Decimal(string: "1234.56") ?? 0, currency: "EUR", balanceType: .booked),
-                RoutexModels.Balance(amount: Decimal(string: "1200.00") ?? 0, currency: "EUR", balanceType: .available),
-            ])
-        }
-        return YAXIOutcome(payload: RXBalances(balances: entries), consent: nil, session: Data("s2".utf8))
+        let entry = AccountBalances(account: account, balances: [
+            RoutexModels.Balance(amount: Decimal(string: "1234.56") ?? 0, currency: "EUR", balanceType: .booked),
+            RoutexModels.Balance(amount: Decimal(string: "1200.00") ?? 0, currency: "EUR", balanceType: .available),
+        ])
+        return YAXIOutcome(payload: RXBalances(balances: [entry]), consent: nil, session: Data("s2".utf8))
     }
 
     func transactions(consent: Data, account: AccountReference, from: BankDay, session: Data?, userInSession: Bool) async throws -> YAXIOutcome<[RXTransaction]> {
@@ -208,10 +208,11 @@ final class FakeBackend: YAXIBackend, @unchecked Sendable {
         return YAXIOutcome(payload: inRange, consent: nil, session: nil)
     }
 
-    func balances(access: YAXIAccess, accounts: [AccountReference], session: Data?) async throws -> YAXIStep<RXBalances> {
+    func balances(access: YAXIAccess, account: AccountReference, session: Data?) async throws -> YAXIStep<RXBalances> {
         record("balances", true)
         note(access, session)
-        let done = YAXIStep.done(try balancesOutcome(accounts))
+        if interruptsBalances, case .consent = access { throw RoutexError.interruptError }
+        let done = YAXIStep.done(try balancesOutcome(account))
         return balancePolls.map { pollStep(remaining: $0, done: done) } ?? done
     }
 
@@ -317,6 +318,7 @@ final class ScriptedPresenter: AuthChallengePresenter, @unchecked Sendable {
     private let lock = NSLock()
     private let behaviour: Behaviour
     private(set) var challenges: [AuthChallenge] = []
+    var cancels: Bool { behaviour == .cancel }
 
     init(_ behaviour: Behaviour = .approve) {
         self.behaviour = behaviour
@@ -355,13 +357,18 @@ struct Harness {
         self.usage = usage
         states = MemoryStateStore(YAXIConnectionState(bank: TestValues.bank, bankName: "Testbank", consent: consent, accounts: accounts, accountsFetchedAt: fetchedAt))
         self.presenter = presenter
+        // The sheet of a decoupled approval answers in its own task. A presenter that cancels gets real
+        // time between two polls: with a yield alone the bank's approval could win the race.
+        let pause: Duration? = presenter?.cancels == true ? .milliseconds(50) : nil
         connector = YAXIConnector(
             connectionID: TestValues.connection,
             presenter: presenter,
             states: states,
             login: { login },
             backend: { backend },
-            sleep: { _ in await Task.yield() },
+            sleep: { _ in
+                if let pause { try await Task.sleep(for: pause) } else { await Task.yield() }
+            },
             now: now,
             usage: usage
         )

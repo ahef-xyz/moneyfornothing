@@ -1,5 +1,6 @@
 import AppKit
 import MFNCore
+import MFNYAXI
 import SwiftUI
 
 /// Merchant monogram (CLAUDE.md §6 UI): 1–2 letters, colour from a stable hash of the name.
@@ -69,6 +70,25 @@ struct MonogramAvatar: View {
     }
 }
 
+/// A YAXI bank logo as the badge draws it (0.7.2): YAXI's logos are maskable, so the shape is filled
+/// white (black on a really light colour) on the bank's own colour. That reads on light and dark
+/// backgrounds.
+struct YAXIBadgeLogo {
+    let image: NSImage
+    let kind: YAXILogo.Kind
+    let colour: YAXILogo.Colour?
+
+    /// The bank's colour, if the logo is a shape to fill.
+    var plate: Color? {
+        guard kind != .colour, let colour else { return nil }
+        return Color(.sRGB, red: colour.red, green: colour.green, blue: colour.blue)
+    }
+
+    var shapeStyle: Color { colour?.isLight == true ? .black : .white }
+    /// YAXI's mask files have their own margin; a regular logo reaches the edges.
+    var inset: CGFloat { kind == .glyph ? 0.16 : 0 }
+}
+
 /// Bank favicon (loaded from the bank's own site), or a rounded square with the bank's initial.
 struct BankBadge: View {
     let connection: Connection
@@ -76,10 +96,20 @@ struct BankBadge: View {
     /// v12: YAXI's logo ID for a bank that is not a connection yet (search, assistant).
     var yaxiLogoID: String? = nil
     @Environment(AppModel.self) private var model
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    /// The edge of a logo: a hairline, stronger with "Increase Contrast".
+    private func edge(_ shape: RoundedRectangle) -> some View {
+        shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.45 : 0.15), lineWidth: contrast == .increased ? 1 : 0.5)
+    }
+
+    private var yaxiLogo: YAXIBadgeLogo? {
+        guard connection.connectorID == .yaxi else { return nil }
+        return (yaxiLogoID ?? model.yaxiLogoIDs[connection.id]).flatMap { model.yaxiLogos[$0] }
+    }
 
     private var icon: NSImage? {
-        guard connection.connectorID == .yaxi else { return model.bankIcons[connection.connectorID] }
-        return (yaxiLogoID ?? model.yaxiLogoIDs[connection.id]).flatMap { model.yaxiLogos[$0] }
+        connection.connectorID == .yaxi ? yaxiLogo?.image : model.bankIcons[connection.connectorID]
     }
 
     var body: some View {
@@ -91,13 +121,32 @@ struct BankBadge: View {
                 .frame(width: size, height: size)
                 .background(Monogram.bankColor(connection), in: RoundedRectangle(cornerRadius: size * 0.23, style: .continuous))
                 .accessibilityHidden(true)
+        } else if let logo = yaxiLogo, let plate = logo.plate {
+            let shape = RoundedRectangle(cornerRadius: size * 0.23, style: .continuous)
+            Image(nsImage: logo.image)
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .foregroundStyle(logo.shapeStyle)
+                .padding(size * logo.inset)
+                .frame(width: size, height: size)
+                .background(plate, in: shape)
+                // A mask can reach into the corners (ING).
+                .clipShape(shape)
+                // A black or white plate still has an edge on a dark or light background.
+                .overlay(edge(shape))
+                .accessibilityHidden(true)
         } else if let icon {
+            let shape = RoundedRectangle(cornerRadius: size * 0.23, style: .continuous)
             Image(nsImage: icon)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: size * 0.23, style: .continuous))
+                .clipShape(shape)
+                // A YAXI logo without its colour (the list was not available) can be white or black.
+                .overlay { if connection.connectorID == .yaxi { edge(shape) } }
                 .accessibilityHidden(true)
         } else {
             monogram

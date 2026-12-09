@@ -26,12 +26,19 @@ public actor SyncEngine {
     }
 
     public static let minimumAutomaticInterval: TimeInterval = 15 * 60
-    /// v12: banks over YAXI at most every 4 hours: every sync costs calls of the user's YAXI
-    /// contingent (1,000 a month free), and PSD2 banks allow only a few accesses a day without the user.
-    public static let minimumYAXIInterval: TimeInterval = 4 * 60 * 60
+    /// v12: banks over YAXI at most every 6 hours (4 up to 0.7.1): every sync costs calls of the user's
+    /// YAXI contingent (1,000 a month free; since 0.7.2 two per account), and PSD2 banks allow only a few
+    /// accesses a day without the user.
+    public static let minimumYAXIInterval: TimeInterval = 6 * 60 * 60
+    /// From four accounts on the YAXI interval grows by this per account (up to a day), so the calls
+    /// of a month stay the same as with three: 4 accounts wait 8 hours, 6 wait 12. The accounts of
+    /// all YAXI connections count: they share the calls of the user's one YAXI access.
+    public static let yaxiIntervalPerAccount: TimeInterval = 2 * 60 * 60
+    public static let maximumYAXIInterval: TimeInterval = 24 * 60 * 60
 
-    public static func minimumAutomaticInterval(for connector: ConnectorID) -> TimeInterval {
-        connector == .yaxi ? minimumYAXIInterval : minimumAutomaticInterval
+    public static func minimumAutomaticInterval(for connector: ConnectorID, accounts: Int = 0) -> TimeInterval {
+        guard connector == .yaxi else { return minimumAutomaticInterval }
+        return min(max(minimumYAXIInterval, Double(accounts) * yaxiIntervalPerAccount), maximumYAXIInterval)
     }
     public static let maximumConsecutiveFailures = 3
     /// Overlap for incremental fetches so late bookings with older dates are not missed.
@@ -191,8 +198,16 @@ public actor SyncEngine {
         if let until = blockedUntil[id], until > now() { return false }
         if state.consecutiveFailures >= Self.maximumConsecutiveFailures { return false }
         if case let .failed(error) = state.phase, error.forbidsAutomaticRetry { return false }
-        if let last = state.lastSuccess, now().timeIntervalSince(last) < Self.minimumAutomaticInterval(for: connectorID) { return false }
+        if let last = state.lastSuccess {
+            // Only YAXI's interval depends on the number of accounts (of all YAXI connections).
+            let accounts = connectorID == .yaxi ? await Self.yaxiAccountCount(in: store.snapshot()) : 0
+            if now().timeIntervalSince(last) < Self.minimumAutomaticInterval(for: connectorID, accounts: accounts) { return false }
+        }
         return true
+    }
+
+    private static func yaxiAccountCount(in snapshot: LedgerSnapshot) -> Int {
+        snapshot.connections.filter { $0.connectorID == .yaxi }.reduce(0) { $0 + snapshot.accounts(of: $1.id).count }
     }
 
     private func perform(_ id: ConnectionID, connector: any BankConnector, token: UUID) async {

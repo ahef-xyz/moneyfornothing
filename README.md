@@ -22,8 +22,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://www.moneyfornothing.app/screenshots/en/overview-dark.png?v=0.7.0">
-    <img src="https://www.moneyfornothing.app/screenshots/en/overview.png?v=0.7.0" width="820" alt="MFN overview with demo data">
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.moneyfornothing.app/screenshots/en/overview-dark.png?v=0.7.2">
+    <img src="https://www.moneyfornothing.app/screenshots/en/overview.png?v=0.7.2" width="820" alt="MFN overview with demo data">
   </picture>
 </p>
 
@@ -61,8 +61,8 @@ yourself, but you may not pass it on (see [License](#license)).
   than 1,000 further banks (FinTS and PSD2) through YAXI's service: "Andere Bank über YAXI" in the bank
   assistant. YAXI logs in to the bank from an attested enclave (AMD SEV-SNP) and cannot read your data; the
   client in MFN checks that attestation and encrypts every request. MFN issues the tickets on your Mac with your
-  own key and runs no server. Only accounts, balances and transactions; automatic syncs at most every 4 hours,
-  so a few accounts stay within YAXI's free calls. **These connections go through YAXI instead of straight from
+  own key and runs no server. Only accounts, balances and transactions; automatic syncs at most every 6 hours
+  (less often from four accounts on), so they stay within YAXI's free calls. **These connections go through YAXI instead of straight from
   your Mac to the bank.**
 - **New since the last sync.** New transactions are counted per account and marked in the list until you
   select them; filter or sort by them.

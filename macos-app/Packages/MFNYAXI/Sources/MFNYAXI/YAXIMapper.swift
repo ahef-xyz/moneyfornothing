@@ -81,7 +81,14 @@ enum YAXIMapper {
     // MARK: Balances
 
     static func balance(_ balances: RXBalances, for known: YAXIConnectionState.KnownAccount, asOf: Date) throws(ConnectorError) -> MFNCore.Balance {
-        guard let entry = balances.balances.first(where: { matches($0.account, known) }) else {
+        // One account per call since routex-client-swift 0.7.0: a single entry is that account, even if
+        // the bank names it differently (number instead of IBAN).
+        // Only with this account's currency (or none): never another account's balance.
+        let single = balances.balances.count == 1 ? balances.balances.first : nil
+        let fallback = single.flatMap { entry in
+            entry.account.currency.map { $0.uppercased() == known.account.currency.uppercased() } ?? true ? entry : nil
+        }
+        guard let entry = balances.balances.first(where: { matches($0.account, known) }) ?? fallback else {
             throw .formatChanged(detail: "YAXI Saldo fehlt")
         }
         // Without credit line first: a balance with `creditLimitIncluded` is what can be spent, not

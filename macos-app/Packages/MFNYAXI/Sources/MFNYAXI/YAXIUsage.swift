@@ -37,8 +37,11 @@ public final class YAXIUsage: @unchecked Sendable {
     }
 
     /// Automatic syncs wait for the next month.
-    public var pausesAutomaticSyncs: Bool {
-        Double(thisMonth) >= Double(Self.freeCalls) * Self.pauseShare
+    public var pausesAutomaticSyncs: Bool { pausesAutomaticSyncs(needing: 0) }
+
+    /// The same for a sync that needs `calls` more: it must not reach the pause half way.
+    public func pausesAutomaticSyncs(needing calls: Int) -> Bool {
+        Double(thisMonth + max(0, calls)) >= Double(Self.freeCalls) * Self.pauseShare
     }
 
     /// Seconds until the first day of next month (Europe/Berlin), for `rateLimited(retryAfter:)`.

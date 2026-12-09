@@ -12,13 +12,13 @@
         }
       }
     },
-    "Es geht um die Salden deiner Konten.": {
+    "Es geht um den Saldo von „%@“.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This is for your account balances."
+            "value": "This is for the balance of “%@”."
           }
         }
       }
